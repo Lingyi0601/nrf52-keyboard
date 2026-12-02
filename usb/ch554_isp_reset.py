@@ -3,9 +3,9 @@
 CH554 软件复位进入 USB ISP 下载模式脚本
 
 原理 (对应 usb/main.c EP3_OUT 与 usb/usb_descriptor.h report_desc_HID2):
-- CH554 配置接口 (Interface 2) 的 HID UsagePage = 0xFF00, Usage = 0x01
-- Output Report ID = 0x3F，固定 64 字节（1 字节 Report ID + 63 字节负载）
-- 发送 [0x3F, 0xF0, 0x00, ...] 后，CH554 会禁用看门狗并跳转到 0x3800 Bootloader
+- 新版 VIA 固件 (Interface 2): HID UsagePage = 0xFF60, Usage = 0x61，32 字节 Raw HID (无 Report ID)
+- 旧版自定义固件 (Interface 2): HID UsagePage = 0xFF00, Usage = 0x01，64 字节 Output Report (Report ID = 0x3F)
+- 发送 [0xF0, 0x00, ...] (VIA) 或 [0x3F, 0xF0, 0x00, ...] (旧版) 后，CH554 会禁用看门狗并跳转到 0x3800 Bootloader
 
 支持后端:
 - Windows: 原生 Win32 HID API (hid.dll / setupapi.dll / kernel32.dll)，零第三方依赖
@@ -25,13 +25,17 @@ from typing import List, Optional
 
 DEFAULT_VID = 0x0606
 DEFAULT_PID = 0x0111
+VIA_USAGE_PAGE = 0xFF60
+VIA_USAGE = 0x61
+VIA_REPORT_LEN = 32
 VENDOR_USAGE_PAGE = 0xFF00
 VENDOR_USAGE = 0x01
 REPORT_ID = 0x3F
 CMD_ENTER_ISP = 0xF0
 REPORT_LEN = 64
 
-ISP_PACKET = bytes([REPORT_ID, CMD_ENTER_ISP]) + bytes(REPORT_LEN - 2)
+VIA_ISP_PACKET = bytes([CMD_ENTER_ISP, 0x00]) + bytes(VIA_REPORT_LEN - 2)
+LEGACY_ISP_PACKET = bytes([REPORT_ID, CMD_ENTER_ISP]) + bytes(REPORT_LEN - 2)
 
 
 @dataclass
@@ -43,14 +47,33 @@ class HidDeviceInfo:
     manufacturer: str
     product: str
     path: object
-    output_report_len: int = REPORT_LEN
+    output_report_len: int = VIA_REPORT_LEN
     interface_number: int = -1
 
-    def is_vendor_config(self) -> bool:
+    def is_via_config(self) -> bool:
+        return self.usage_page == VIA_USAGE_PAGE and self.usage == VIA_USAGE
+
+    def is_legacy_config(self) -> bool:
         return self.usage_page == VENDOR_USAGE_PAGE and self.usage == VENDOR_USAGE
 
+    def is_vendor_config(self) -> bool:
+        return self.is_via_config() or self.is_legacy_config()
+
+    def build_isp_packet(self, for_win32_or_hidapi: bool = False) -> bytes:
+        if self.is_legacy_config():
+            return LEGACY_ISP_PACKET
+        if for_win32_or_hidapi:
+            # 无 Report ID 的 Raw HID 在 Windows WriteFile / hidapi write 中必须前置 0x00
+            return b"\x00" + VIA_ISP_PACKET
+        return VIA_ISP_PACKET
+
     def format_line(self) -> str:
-        tag = " [配置接口]" if self.is_vendor_config() else ""
+        if self.is_via_config():
+            tag = " [VIA配置接口]"
+        elif self.is_legacy_config():
+            tag = " [旧版配置接口]"
+        else:
+            tag = ""
         name = f"{self.manufacturer} {self.product}".strip() or "(未知设备)"
         return (
             f"VID=0x{self.vid:04X} PID=0x{self.pid:04X} "
@@ -276,7 +299,7 @@ def _win32_enumerate() -> List[HidDeviceInfo]:
 
                 usage_page = 0
                 usage = 0
-                out_len = REPORT_LEN
+                out_len = 0
                 preparsed = ctypes.c_void_p()
                 if hid.HidD_GetPreparsedData(handle, ctypes.byref(preparsed)):
                     try:
@@ -284,10 +307,16 @@ def _win32_enumerate() -> List[HidDeviceInfo]:
                         if hid.HidP_GetCaps(preparsed, ctypes.byref(caps)) == hidp_status_success:
                             usage_page = caps.UsagePage
                             usage = caps.Usage
-                            if caps.OutputReportByteLength > 0:
-                                out_len = caps.OutputReportByteLength
+                            out_len = caps.OutputReportByteLength
                     finally:
                         hid.HidD_FreePreparsedData(preparsed)
+
+                if out_len <= 0:
+                    out_len = (
+                        REPORT_LEN
+                        if usage_page == VENDOR_USAGE_PAGE
+                        else (VIA_REPORT_LEN + 1)
+                    )
 
                 manufacturer = _win32_read_wchar_string(hid.HidD_GetManufacturerString, handle)
                 product = _win32_read_wchar_string(hid.HidD_GetProductString, handle)
@@ -328,8 +357,9 @@ def _win32_send_reset(dev: HidDeviceInfo) -> None:
         raise OSError(f"无法打开 HID 设备进行写入 (Win32 error={err}): {dev.path}")
 
     try:
-        write_len = max(dev.output_report_len, REPORT_LEN)
-        payload = ISP_PACKET + bytes(write_len - len(ISP_PACKET))
+        packet = dev.build_isp_packet(for_win32_or_hidapi=True)
+        write_len = max(dev.output_report_len, len(packet))
+        payload = packet + bytes(write_len - len(packet))
         buf = ctypes.create_string_buffer(payload, write_len)
         written = ctypes.c_uint32(0)
 
@@ -510,9 +540,11 @@ def _iokit_send_reset(target: HidDeviceInfo) -> None:
                 if rc != 0:
                     raise OSError(f"IOHIDDeviceOpen 失败 (IOReturn=0x{rc & 0xFFFFFFFF:08X})")
                 try:
-                    buf = ctypes.create_string_buffer(ISP_PACKET, REPORT_LEN)
+                    packet = target.build_isp_packet(for_win32_or_hidapi=False)
+                    report_id = REPORT_ID if target.is_legacy_config() else 0
+                    buf = ctypes.create_string_buffer(packet, len(packet))
                     ret = iokit.IOHIDDeviceSetReport(
-                        dev, 1, REPORT_ID, buf, REPORT_LEN  # kIOHIDReportTypeOutput = 1
+                        dev, 1, report_id, buf, len(packet)  # kIOHIDReportTypeOutput = 1
                     )
                     # CH554 立即断线进入 0x3800 时，macOS 可能返回 kIOReturnAborted / kIOReturnNotAttached
                     if ret not in (0, -536870165, -536870212, -536870184):
@@ -555,14 +587,15 @@ def _hidapi_enumerate() -> List[HidDeviceInfo]:
 def _hidapi_send_reset(dev: HidDeviceInfo) -> None:
     import hid  # type: ignore
 
+    packet = dev.build_isp_packet(for_win32_or_hidapi=True)
     if hasattr(hid, "Device"):
         with hid.Device(path=dev.path) as hdev:
-            hdev.write(ISP_PACKET)
+            hdev.write(packet)
     else:
         hdev = hid.device()
         hdev.open_path(dev.path)
         try:
-            hdev.write(ISP_PACKET)
+            hdev.write(packet)
         finally:
             hdev.close()
 
@@ -578,15 +611,31 @@ def _pyusb_enumerate() -> List[HidDeviceInfo]:
         except Exception:
             mfg = ""
             prod = ""
+        usage_page = VIA_USAGE_PAGE
+        usage = VIA_USAGE
+        out_len = VIA_REPORT_LEN
+        try:
+            cfg = dev.get_active_configuration()
+            intf = cfg[(2, 0)]
+            for ep in intf:
+                if ep.bEndpointAddress == 0x03 and ep.wMaxPacketSize >= 64:
+                    usage_page = VENDOR_USAGE_PAGE
+                    usage = VENDOR_USAGE
+                    out_len = REPORT_LEN
+                    break
+        except Exception:
+            pass
         results.append(
             HidDeviceInfo(
                 vid=dev.idVendor,
                 pid=dev.idProduct,
-                usage_page=VENDOR_USAGE_PAGE,
-                usage=VENDOR_USAGE,
+                usage_page=usage_page,
+                usage=usage,
                 manufacturer=mfg,
                 product=prod,
                 path=(dev.bus, dev.address),
+                output_report_len=out_len,
+                interface_number=2,
             )
         )
     return results
@@ -608,8 +657,9 @@ def _pyusb_send_reset(target: HidDeviceInfo) -> None:
     except Exception:
         pass
 
+    packet = target.build_isp_packet(for_win32_or_hidapi=False)
     try:
-        dev.write(0x03, ISP_PACKET, timeout=1000)
+        dev.write(0x03, packet, timeout=1000)
     except usb.core.USBError:
         # CH554 收到指令后立刻断开跳转 ISP，可能引发超时/断连错误
         pass
@@ -672,7 +722,7 @@ def select_target(
         if len(candidates) == 1:
             return candidates[0]
         if len(candidates) > 1:
-            print("检测到多个配置接口 (UsagePage=0xFF00) 设备，请使用 --vid / --pid 指定:", file=sys.stderr)
+            print("检测到多个配置接口 (UsagePage=0xFF60/0xFF00) 设备，请使用 --vid / --pid 指定:", file=sys.stderr)
             for item in candidates:
                 print(f"  {item.format_line()}", file=sys.stderr)
             return None
@@ -680,6 +730,7 @@ def select_target(
 
     exact = [d for d in devices if d.vid == vid and d.pid == pid and d.is_vendor_config()]
     if exact:
+        exact.sort(key=lambda d: 0 if d.is_via_config() else 1)
         return exact[0]
 
     # 部分后端 (如 pyusb) 无法读取 HID UsagePage，仅按 VID/PID 兜底
@@ -689,7 +740,7 @@ def select_target(
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="向 CH554 发送软件复位命令 (0x3F 0xF0)，进入 USB ISP 下载模式"
+        description="向 CH554 发送软件复位命令 (兼容 VIA 0xFF60 与旧版 0xFF00)，进入 USB ISP 下载模式"
     )
     parser.add_argument("-l", "--list", action="store_true", help="列出当前系统的 HID 设备")
     parser.add_argument(
@@ -707,7 +758,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument(
         "--any",
         action="store_true",
-        help="不限 VID/PID，自动匹配唯一一个 UsagePage=0xFF00 的配置接口设备",
+        help="不限 VID/PID，自动匹配唯一一个 VIA (0xFF60) 或旧版 (0xFF00) 配置接口设备",
     )
     parser.add_argument(
         "--backend",
@@ -736,7 +787,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     target = select_target(devices, args.vid, args.pid, args.any)
     if target is None:
         print(
-            f"未找到目标设备 (backend={backend}, VID=0x{args.vid:04X}, PID=0x{args.pid:04X}, UsagePage=0xFF00)。",
+            f"未找到目标设备 (backend={backend}, VID=0x{args.vid:04X}, PID=0x{args.pid:04X}, UsagePage=0xFF60/0xFF00)。",
             file=sys.stderr,
         )
         vendor_devs = [d for d in devices if d.is_vendor_config()]

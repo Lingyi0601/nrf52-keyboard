@@ -28,6 +28,8 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #include <stdio.h>
 #include <string.h>
 
+#define RAW_EPSIZE 32
+
 typedef void (*func)(void);
 const func isp_enter = 0x3800;
 
@@ -117,17 +119,16 @@ void KeyboardExtraUpload(uint8_t* packet, uint8_t len)
  */
 void ResponseConfigurePacket(uint8_t* packet, uint8_t len)
 {
-    if (len > 63 || !usb_state.is_ready || (USB_MIS_ST & bUMS_SUSPEND))
+    if (len > RAW_EPSIZE || !usb_state.is_ready || (USB_MIS_ST & bUMS_SUSPEND))
         return;
 
     IE_USB = 0;
     usb_state.is_busy = true;
-    Ep3Buffer[64] = 0x3f; // packet id
-    memcpy(&Ep3Buffer[65], packet, len);
-    if (len < 63) {
-        memset(&Ep3Buffer[65 + len], 0, 63 - len);
+    memcpy(&Ep3Buffer[64], packet, len);
+    if (len < RAW_EPSIZE) {
+        memset(&Ep3Buffer[64 + len], 0, RAW_EPSIZE - len);
     }
-    UEP3_T_LEN = 64;
+    UEP3_T_LEN = RAW_EPSIZE;
     UEP3_CTRL = UEP3_CTRL & ~MASK_UEP_T_RES | UEP_T_RES_ACK;
     IE_USB = 1;
 }
@@ -162,22 +163,23 @@ static void DisableWatchDog()
  */
 void EP3_OUT()
 {
-    uint8_t payload_len;
-    uint8_t len;
-    if (USB_RX_LEN < 3)
+    if (USB_RX_LEN == 0)
         return;
-    payload_len = Ep3Buffer[2];
-    if (payload_len > 60)
-        return;
-    len = payload_len + 2;
-    if (Ep3Buffer[1] == 0xF0 && len == 2) {
+
+    // 兼容旧版 0x3F Report-ID 复位包与 VIA 32 字节 Raw HID 复位包
+    if ((USB_RX_LEN >= 3 && Ep3Buffer[0] == 0x3F && Ep3Buffer[1] == 0xF0 && Ep3Buffer[2] == 0x00) ||
+        (USB_RX_LEN >= 2 && Ep3Buffer[0] == 0xF0 && Ep3Buffer[1] == 0x00)) {
         DisableWatchDog();
         USB_CTRL = 0;
         UDEV_CTRL = 0x80;
         DelayMs(10);
         isp_enter();
     }
-    uart_send_keymap(&Ep3Buffer[1], len);
+
+    if (USB_RX_LEN < RAW_EPSIZE) {
+        memset((uint8_t*)&Ep3Buffer[USB_RX_LEN], 0, RAW_EPSIZE - USB_RX_LEN);
+    }
+    uart_send_keymap((uint8_t*)Ep3Buffer, RAW_EPSIZE);
 }
 
 /**
