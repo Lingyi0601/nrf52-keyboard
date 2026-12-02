@@ -58,6 +58,17 @@ static void uart_tx(uint8_t c)
 }
 
 /**
+ * @brief 发送字节间节流延时（~380us @ 24MHz，防 nRF52 被 BLE 抢占时 UART0 溢出）
+ *
+ */
+static void uart_tx_pace(void)
+{
+    for (volatile uint16_t i = 0; i < 220; i++) {
+        __asm__("nop");
+    }
+}
+
+/**
  * @brief 接收数据
  * 
  * @return uint8_t 
@@ -94,6 +105,7 @@ void uart_init()
     U1SMOD = 1; // fast mode
     U1REN = 1; //串口0接收使能
     SBAUD1 = 256 - (FREQ_SYS / 16 / 115200) & 0xFF;
+    IP_EX |= bIP_UART1; // 提升 UART1 接收中断优先级，防止被 USB 中断阻塞丢字节
     IE_UART1 = 1; //启用串口中断
 }
 
@@ -171,9 +183,9 @@ static uint8_t busy_ticks = 0;
  */
 void uart_check()
 {
-    // UART接收超时强制退出（5ms 无新字节则复位）
+    // UART接收超时强制退出（20ms 无新字节则复位）
     if (uart_rx_state == STATE_DATA && last_pos == pos) {
-        if (++rx_idle_ticks >= 5) {
+        if (++rx_idle_ticks >= 20) {
             IE_UART1 = 0;
             if (uart_rx_state == STATE_DATA && last_pos == pos) {
                 uart_rx_state = STATE_IDLE;
@@ -206,13 +218,12 @@ void uart_check()
 
 #ifdef VIA_ENABLE
     if (via_req_pending && send_len == 0) {
-        if (++via_retry_ticks >= 100) {
+        if (++via_retry_ticks >= 80) {
             via_retry_ticks = 0;
-            if (via_retry_count < 3 && via_req_len > 0) {
+            if (via_retry_count < 4 && via_req_len > 0) {
                 IE_USB = 0;
-                if (send_len == 0) {
+                if (via_req_pending && send_len == 0) {
                     send_len = via_req_len;
-                    UEP3_CTRL = (UEP3_CTRL & ~MASK_UEP_R_RES) | UEP_R_RES_NAK;
                     via_retry_count++;
                 }
                 IE_USB = 1;
@@ -242,10 +253,12 @@ void uart_check()
             uint8_t tx_len = send_len;
             for (uint8_t i = 0; i < tx_len; i++) {
                 uart_tx(send_buff[i]);
+                if (i + 1 < tx_len) {
+                    uart_tx_pace();
+                }
             }
             IE_USB = 0;
             send_len = 0;
-            UEP3_CTRL = (UEP3_CTRL & ~MASK_UEP_R_RES) | UEP_R_RES_ACK;
             IE_USB = 1;
         } else if (!usb_state.is_busy) { // USB 当前空闲，可以轮询下一个数据包
             // 没有等待发送的数据，发送定期Query状态包
