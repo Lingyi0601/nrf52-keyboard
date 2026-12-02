@@ -128,8 +128,6 @@ enum via_rgb_value_id {
 #define QK_MACRO_END 0x777F
 #define QK_UNDERGLOW_TOG 0x7820
 #define QK_UNDERGLOW_SPD 0x782A
-#define QK_RGB_MATRIX_TOG 0x7842
-#define QK_RGB_MATRIX_SPD 0x784C
 #define QK_BOOTLOADER 0x7C00
 #define QK_KB_BASE 0x7E00
 #define QK_KB_COUNT 10
@@ -150,35 +148,28 @@ static volatile uint8_t s_rx_tail = 0;
 static uint8_t s_dirty_mask = 0;
 static uint32_t s_dirty_deadline = 0;
 
-// 布局选项持久化
-#ifdef CONFIG_STORAGE
-CONFIG_SECTION(via_layout_options, 4);
-#else
-static uint32_t s_layout_options_ram = 0;
-#endif
-
+// 布局选项持久化（使用独立 FDS 记录 0x0498，不占用并破坏原有 config 块）
 static uint32_t via_layout_options_get(void)
 {
-#ifdef CONFIG_STORAGE
-    return ((uint32_t)via_layout_options.data[0] << 24)
-        | ((uint32_t)via_layout_options.data[1] << 16)
-        | ((uint32_t)via_layout_options.data[2] << 8)
-        | (uint32_t)via_layout_options.data[3];
-#else
-    return s_layout_options_ram;
-#endif
+    uint8_t buf[4] = { 0 };
+    if (storage_read_data(STORAGE_VIA_LAYOUT, 0, 4, buf) == 4) {
+        return ((uint32_t)buf[0] << 24)
+            | ((uint32_t)buf[1] << 16)
+            | ((uint32_t)buf[2] << 8)
+            | (uint32_t)buf[3];
+    }
+    return 0;
 }
 
 static void via_layout_options_set(uint32_t val)
 {
-#ifdef CONFIG_STORAGE
-    via_layout_options.data[0] = (uint8_t)(val >> 24);
-    via_layout_options.data[1] = (uint8_t)(val >> 16);
-    via_layout_options.data[2] = (uint8_t)(val >> 8);
-    via_layout_options.data[3] = (uint8_t)(val & 0xFF);
-#else
-    s_layout_options_ram = val;
-#endif
+    uint8_t buf[4] = {
+        (uint8_t)(val >> 24),
+        (uint8_t)(val >> 16),
+        (uint8_t)(val >> 8),
+        (uint8_t)(val & 0xFF),
+    };
+    storage_write_data(STORAGE_VIA_LAYOUT, 0, 4, buf);
 }
 
 static void via_mark_dirty(uint8_t mask)
@@ -193,8 +184,11 @@ static void via_flush_dirty_if_due(bool force)
         return;
     }
     if (force || timer_expired32(timer_read32(), s_dirty_deadline)) {
-        storage_write(s_dirty_mask);
-        s_dirty_mask = 0;
+        uint8_t failed = storage_write_mask(s_dirty_mask);
+        s_dirty_mask = failed;
+        if (failed != 0) {
+            s_dirty_deadline = timer_read32() + VIA_SAVE_DEBOUNCE_MS;
+        }
     }
 }
 
@@ -282,28 +276,32 @@ static uint8_t tmk_basic_to_via_low(uint8_t tmk_kc)
     return tmk_kc;
 }
 
-static uint8_t via_basic_to_tmk(uint8_t via_kc)
+static bool via_basic_to_tmk(uint8_t via_kc, uint8_t* out_kc)
 {
+    if (via_kc == 0x00 || via_kc == 0x01 || (via_kc >= 0x04 && via_kc <= 0xA7)
+        || (via_kc >= 0xE0 && via_kc <= 0xE7)) {
+        *out_kc = via_kc;
+        return true;
+    }
     if (via_kc >= 0xA8 && via_kc <= 0xBE) {
         for (uint8_t i = 0; i < (uint8_t)(sizeof(s_tmk_to_via_media) / sizeof(s_tmk_to_via_media[0])); i++) {
             if ((uint8_t)(s_tmk_to_via_media[i] & 0xFF) == via_kc) {
-                return (uint8_t)(0xA8 + i);
+                *out_kc = (uint8_t)(0xA8 + i);
+                return true;
             }
         }
-        return KC_NO;
-    }
-    if (via_kc >= 0xBF && via_kc <= 0xCC) {
-        return KC_NO;
+        return false;
     }
     if (via_kc >= 0xCD && via_kc <= 0xDF) {
         for (uint8_t i = 0; i < (uint8_t)(sizeof(s_tmk_to_via_mouse) / sizeof(s_tmk_to_via_mouse[0])); i++) {
             if ((uint8_t)(s_tmk_to_via_mouse[i] & 0xFF) == via_kc) {
-                return (uint8_t)(0xF0 + i);
+                *out_kc = (uint8_t)(0xF0 + i);
+                return true;
             }
         }
-        return KC_NO;
+        return false;
     }
-    return via_kc;
+    return false;
 }
 
 static int8_t bit_to_layer_in_part(uint8_t part, uint8_t bits)
@@ -409,90 +407,135 @@ static uint16_t tmk_action_to_via(action_t act)
     }
 }
 
-static action_t via_keycode_to_tmk(uint16_t via_kc)
+static bool via_keycode_to_tmk(uint16_t via_kc, action_t* out_act)
 {
-    action_t act = ACTION_NO;
-
     if (via_kc == 0x0000) {
-        return act;
+        action_t act = ACTION_NO;
+        *out_act = act;
+        return true;
     }
     if (via_kc == 0x0001) {
         action_t trns = ACTION_TRANSPARENT;
-        return trns;
+        *out_act = trns;
+        return true;
     }
     if (via_kc <= 0x00FF) {
-        uint8_t basic = via_basic_to_tmk((uint8_t)via_kc);
+        uint8_t basic = KC_NO;
+        if (!via_basic_to_tmk((uint8_t)via_kc, &basic)) {
+            return false;
+        }
         action_t key_act = ACTION_KEY(basic);
-        return key_act;
+        *out_act = key_act;
+        return true;
     }
     if (via_kc <= QK_MODS_END) {
         uint16_t mods5 = (via_kc >> 8) & 0x1F;
-        uint8_t basic = via_basic_to_tmk((uint8_t)(via_kc & 0xFF));
-        action_t mods_act = ACTION_MODS_KEY(mods5 << 8, basic);
-        return mods_act;
+        uint8_t basic_raw = (uint8_t)(via_kc & 0xFF);
+        if (mods5 == 0 || (basic_raw != 0x00 && (basic_raw < 0x04 || basic_raw > 0xA4))) {
+            return false;
+        }
+        action_t mods_act = ACTION_MODS_KEY(mods5 << 8, basic_raw);
+        *out_act = mods_act;
+        return true;
     }
     if (via_kc >= QK_MOD_TAP_BASE && via_kc <= QK_MOD_TAP_END) {
         uint16_t mods5 = (via_kc >> 8) & 0x1F;
-        uint8_t basic = via_basic_to_tmk((uint8_t)(via_kc & 0xFF));
-        if (basic < 0x04) {
-            return act;
+        uint8_t basic_raw = (uint8_t)(via_kc & 0xFF);
+        if (mods5 == 0 || basic_raw < 0x04 || basic_raw > 0xA4) {
+            return false;
         }
-        action_t mt_act = ACTION_MODS_TAP_KEY(mods5 << 8, basic);
-        return mt_act;
+        action_t mt_act = ACTION_MODS_TAP_KEY(mods5 << 8, basic_raw);
+        *out_act = mt_act;
+        return true;
     }
     if (via_kc >= QK_LAYER_TAP_BASE && via_kc <= QK_LAYER_TAP_END) {
         uint8_t layer = (via_kc >> 8) & 0x0F;
-        uint8_t basic = via_basic_to_tmk((uint8_t)(via_kc & 0xFF));
-        action_t lt_act = ACTION_LAYER_TAP_KEY(layer, basic);
-        return lt_act;
+        uint8_t basic_raw = (uint8_t)(via_kc & 0xFF);
+        if (layer >= DYNAMIC_KEYMAP_LAYER_COUNT
+            || !((basic_raw >= 0x04 && basic_raw <= 0xA4) || (basic_raw >= 0xE0 && basic_raw <= 0xE7))) {
+            return false;
+        }
+        action_t lt_act = ACTION_LAYER_TAP_KEY(layer, basic_raw);
+        *out_act = lt_act;
+        return true;
     }
     if (via_kc >= QK_LAYER_MOD_BASE && via_kc <= QK_LAYER_MOD_END) {
         uint8_t layer = (via_kc >> 5) & 0x0F;
         uint8_t mods5 = via_kc & 0x1F;
+        if (layer >= DYNAMIC_KEYMAP_LAYER_COUNT || mods5 == 0) {
+            return false;
+        }
         action_t lm_act = ACTION_LAYER_MODS(layer, (uint16_t)mods5 << 8);
-        return lm_act;
+        *out_act = lm_act;
+        return true;
     }
     if (via_kc >= QK_TO_BASE && via_kc <= QK_TO_END) {
         uint8_t layer = via_kc & 0x1F;
+        if (layer >= DYNAMIC_KEYMAP_LAYER_COUNT) {
+            return false;
+        }
         action_t to_act = ACTION_LAYER_SET(layer, ON_PRESS);
-        return to_act;
+        *out_act = to_act;
+        return true;
     }
     if (via_kc >= QK_MOMENTARY_BASE && via_kc <= QK_MOMENTARY_END) {
         uint8_t layer = via_kc & 0x1F;
+        if (layer >= DYNAMIC_KEYMAP_LAYER_COUNT) {
+            return false;
+        }
         action_t mo_act = ACTION_LAYER_MOMENTARY(layer);
-        return mo_act;
+        *out_act = mo_act;
+        return true;
     }
     if (via_kc >= QK_DEF_LAYER_BASE && via_kc <= QK_DEF_LAYER_END) {
         uint8_t layer = via_kc & 0x1F;
+        if (layer >= DYNAMIC_KEYMAP_LAYER_COUNT) {
+            return false;
+        }
         action_t df_act = ACTION_DEFAULT_LAYER_SET(layer);
-        return df_act;
+        *out_act = df_act;
+        return true;
     }
     if (via_kc >= QK_TOGGLE_LAYER_BASE && via_kc <= QK_TOGGLE_LAYER_END) {
         uint8_t layer = via_kc & 0x1F;
+        if (layer >= DYNAMIC_KEYMAP_LAYER_COUNT) {
+            return false;
+        }
         action_t tg_act = ACTION_LAYER_TOGGLE(layer);
-        return tg_act;
+        *out_act = tg_act;
+        return true;
     }
     if (via_kc >= QK_ONE_SHOT_MOD_BASE && via_kc <= QK_ONE_SHOT_MOD_END) {
         uint16_t mods5 = via_kc & 0x1F;
+        if (mods5 == 0) {
+            return false;
+        }
         action_t osm_act = ACTION_MODS_ONESHOT(mods5 << 8);
-        return osm_act;
+        *out_act = osm_act;
+        return true;
     }
     if (via_kc >= QK_LAYER_TAP_TOGGLE_BASE && via_kc <= QK_LAYER_TAP_TOGGLE_END) {
         uint8_t layer = via_kc & 0x1F;
+        if (layer >= DYNAMIC_KEYMAP_LAYER_COUNT) {
+            return false;
+        }
         action_t tt_act = ACTION_LAYER_TAP_TOGGLE(layer);
-        return tt_act;
+        *out_act = tt_act;
+        return true;
     }
     if (via_kc == QK_MAGIC_TOGGLE_NKRO) {
         action_t nk_act = ACTION_FUNCTION_OPT(KEYBOARD_CONTROL, CONTROL_NKRO);
-        return nk_act;
+        *out_act = nk_act;
+        return true;
     }
     if (via_kc >= QK_MACRO_BASE && via_kc <= QK_MACRO_END) {
         uint8_t id = (uint8_t)(via_kc - QK_MACRO_BASE);
-        if (id < VIA_MACRO_COUNT) {
-            action_t macro_act = ACTION_MACRO(id);
-            return macro_act;
+        if (id >= VIA_MACRO_COUNT) {
+            return false;
         }
-        return act;
+        action_t macro_act = ACTION_MACRO(id);
+        *out_act = macro_act;
+        return true;
     }
     if (via_kc >= QK_UNDERGLOW_TOG && via_kc <= QK_UNDERGLOW_SPD) {
         uint8_t opt = (uint8_t)(via_kc - QK_UNDERGLOW_TOG);
@@ -501,28 +544,22 @@ static action_t via_keycode_to_tmk(uint16_t via_kc)
 #else
         action_t rgb_act = ACTION_FUNCTION_OPT(RGBLIGHT_CONTROL, opt);
 #endif
-        return rgb_act;
-    }
-    if (via_kc >= QK_RGB_MATRIX_TOG && via_kc <= QK_RGB_MATRIX_SPD) {
-        uint8_t opt = (uint8_t)(via_kc - QK_RGB_MATRIX_TOG);
-#ifdef RGB_MATRIX_ENABLE
-        action_t rgb_act = ACTION_FUNCTION_OPT(RGBMATRIX_CONTROL, opt);
-#else
-        action_t rgb_act = ACTION_FUNCTION_OPT(RGBLIGHT_CONTROL, opt);
-#endif
-        return rgb_act;
+        *out_act = rgb_act;
+        return true;
     }
     if (via_kc == QK_BOOTLOADER) {
         action_t boot_act = ACTION_FUNCTION_OPT(KEYBOARD_CONTROL, CONTROL_BOOTLOADER);
-        return boot_act;
+        *out_act = boot_act;
+        return true;
     }
     if (via_kc >= QK_KB_BASE && via_kc < QK_KB_BASE + QK_KB_COUNT) {
         uint8_t idx = (uint8_t)(via_kc - QK_KB_BASE);
         action_t kb_act = ACTION_FUNCTION_OPT(s_custom_fn_table[idx].id, s_custom_fn_table[idx].opt);
-        return kb_act;
+        *out_act = kb_act;
+        return true;
     }
 
-    return act;
+    return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -546,28 +583,41 @@ static uint16_t via_dynamic_keymap_get_keycode(uint8_t layer, uint8_t row, uint8
 #endif
 }
 
-static void via_dynamic_keymap_set_keycode(uint8_t layer, uint8_t row, uint8_t col, uint16_t via_kc)
+static bool via_dynamic_keymap_set_keycode(uint8_t layer, uint8_t row, uint8_t col, uint16_t via_kc)
 {
     if (layer >= DYNAMIC_KEYMAP_LAYER_COUNT || layer >= MAX_LAYER
         || row >= MATRIX_ROWS || col >= MATRIX_COLS) {
-        return;
+        return false;
     }
 
+    action_t act = ACTION_NO;
+    if (!via_keycode_to_tmk(via_kc, &act)) {
+        return false;
+    }
+
+#ifndef ACTIONMAP_ENABLE
+    uint8_t raw = KC_NO;
+    if (act.code == 0x0000) {
+        raw = KC_NO;
+    } else if (act.code == 0x0001) {
+        raw = KC_TRNS;
+    } else if (act.kind.id == ACT_LMODS && act.key.mods == 0) {
+        raw = act.key.code;
+    } else {
+        return false;
+    }
+#endif
+
     storage_keymap_ensure_loaded();
-    action_t act = via_keycode_to_tmk(via_kc);
     uint16_t offset = (uint16_t)layer * KEYMAP_LAYER_SIZE
         + (uint16_t)row * KEYMAP_ROW_SIZE
         + (uint16_t)col * SINGLE_KEY_SIZE;
 
 #ifdef ACTIONMAP_ENABLE
     uint8_t raw[2] = { (uint8_t)(act.code & 0xFF), (uint8_t)(act.code >> 8) };
-    storage_write_data(STORAGE_KEYMAP, offset, 2, raw);
+    return storage_write_data(STORAGE_KEYMAP, offset, 2, raw) == 2;
 #else
-    uint8_t raw = (act.kind.id == ACT_LMODS && act.key.mods == 0) ? act.key.code : KC_NO;
-    if (act.code == 0x0001) {
-        raw = KC_TRNS;
-    }
-    storage_write_data(STORAGE_KEYMAP, offset, 1, &raw);
+    return storage_write_data(STORAGE_KEYMAP, offset, 1, &raw) == 1;
 #endif
 }
 
@@ -580,34 +630,39 @@ static void via_dynamic_keymap_get_buffer(uint16_t offset, uint16_t size, uint8_
 {
     uint16_t total = via_virtual_keymap_byte_size();
     uint16_t stride_layer = (uint16_t)MATRIX_ROWS * MATRIX_COLS;
+    if (offset >= total) {
+        return;
+    }
 
-    for (uint16_t i = 0; i < size; i++) {
-        uint16_t pos = offset + i;
-        if (pos >= total) {
-            out[i] = 0;
-            continue;
-        }
+    for (uint16_t i = 0; i < size && i < (uint16_t)(total - offset); i++) {
+        uint16_t pos = (uint16_t)(offset + i);
         uint16_t key_idx = pos >> 1;
         uint8_t layer = (uint8_t)(key_idx / stride_layer);
         uint16_t rem = key_idx % stride_layer;
         uint8_t row = (uint8_t)(rem / MATRIX_COLS);
         uint8_t col = (uint8_t)(rem % MATRIX_COLS);
         uint16_t kc = via_dynamic_keymap_get_keycode(layer, row, col);
-        out[i] = (pos & 1) ? (uint8_t)(kc & 0xFF) : (uint8_t)(kc >> 8);
+        out[i] = (pos & 1U) ? (uint8_t)(kc & 0xFF) : (uint8_t)(kc >> 8);
     }
 }
 
-static void via_dynamic_keymap_set_buffer(uint16_t offset, uint16_t size, const uint8_t* in)
+static bool via_dynamic_keymap_set_buffer(uint16_t offset, uint16_t size, const uint8_t* in)
 {
     uint16_t total = via_virtual_keymap_byte_size();
     uint16_t stride_layer = (uint16_t)MATRIX_ROWS * MATRIX_COLS;
+    bool any_written = false;
+    if (offset >= total) {
+        return false;
+    }
+
+    uint16_t max_bytes = (uint16_t)(total - offset);
+    if (size > max_bytes) {
+        size = max_bytes;
+    }
 
     uint16_t i = 0;
     while (i < size) {
-        uint16_t pos = offset + i;
-        if (pos >= total) {
-            break;
-        }
+        uint16_t pos = (uint16_t)(offset + i);
         uint16_t key_idx = pos >> 1;
         uint8_t layer = (uint8_t)(key_idx / stride_layer);
         uint16_t rem = key_idx % stride_layer;
@@ -616,7 +671,7 @@ static void via_dynamic_keymap_set_buffer(uint16_t offset, uint16_t size, const 
 
         if ((pos & 1U) == 0 && (i + 1U) < size) {
             uint16_t kc = ((uint16_t)in[i] << 8) | in[i + 1U];
-            via_dynamic_keymap_set_keycode(layer, row, col, kc);
+            any_written |= via_dynamic_keymap_set_keycode(layer, row, col, kc);
             i += 2;
         } else {
             uint16_t cur = via_dynamic_keymap_get_keycode(layer, row, col);
@@ -625,10 +680,12 @@ static void via_dynamic_keymap_set_buffer(uint16_t offset, uint16_t size, const 
             } else {
                 cur = (cur & 0x00FFU) | ((uint16_t)in[i] << 8);
             }
-            via_dynamic_keymap_set_keycode(layer, row, col, cur);
+            any_written |= via_dynamic_keymap_set_keycode(layer, row, col, cur);
             i += 1;
         }
     }
+
+    return any_written;
 }
 
 // ---------------------------------------------------------------------------
@@ -672,6 +729,35 @@ static bool s_macro_releasing_tap = false;
 static uint8_t s_macro_tap_kc = KC_NO;
 static bool s_macro_tap_shift = false;
 
+#define VIA_MACRO_HELD_MAX 16
+static uint8_t s_macro_held_keys[VIA_MACRO_HELD_MAX];
+static uint8_t s_macro_held_count = 0;
+
+static void via_macro_track_down(uint8_t tmk_kc)
+{
+    for (uint8_t i = 0; i < s_macro_held_count; i++) {
+        if (s_macro_held_keys[i] == tmk_kc) {
+            return;
+        }
+    }
+    if (s_macro_held_count < VIA_MACRO_HELD_MAX) {
+        s_macro_held_keys[s_macro_held_count++] = tmk_kc;
+    }
+}
+
+static void via_macro_track_up(uint8_t tmk_kc)
+{
+    for (uint8_t i = 0; i < s_macro_held_count; i++) {
+        if (s_macro_held_keys[i] == tmk_kc) {
+            for (uint8_t j = i; (uint8_t)(j + 1U) < s_macro_held_count; j++) {
+                s_macro_held_keys[j] = s_macro_held_keys[j + 1U];
+            }
+            s_macro_held_count--;
+            return;
+        }
+    }
+}
+
 static void via_macro_stop(void)
 {
     if (s_macro_releasing_tap && s_macro_tap_kc != KC_NO) {
@@ -679,6 +765,9 @@ static void via_macro_stop(void)
         if (s_macro_tap_shift) {
             unregister_code(KC_LSHIFT);
         }
+    }
+    while (s_macro_held_count > 0) {
+        unregister_code(s_macro_held_keys[--s_macro_held_count]);
     }
     s_macro_releasing_tap = false;
     s_macro_tap_kc = KC_NO;
@@ -742,8 +831,8 @@ static void via_macro_timer_handler(void* p_context)
                 via_macro_stop();
                 return;
             }
-            uint8_t tmk_kc = via_basic_to_tmk(macro_block[s_macro_offset++]);
-            if (tmk_kc == KC_NO) {
+            uint8_t tmk_kc = KC_NO;
+            if (!via_basic_to_tmk(macro_block[s_macro_offset++], &tmk_kc) || tmk_kc == KC_NO) {
                 return;
             }
             if (sub == 0x01) {
@@ -752,8 +841,10 @@ static void via_macro_timer_handler(void* p_context)
                 s_macro_tap_shift = false;
                 s_macro_releasing_tap = true;
             } else if (sub == 0x02) {
+                via_macro_track_down(tmk_kc);
                 register_code(tmk_kc);
             } else {
+                via_macro_track_up(tmk_kc);
                 unregister_code(tmk_kc);
             }
         } else if (sub == 0x04) {
@@ -859,6 +950,9 @@ static bool via_custom_set_value(uint8_t channel, uint8_t value_id, const uint8_
             rgb_matrix_sethsv_noeeprom(rgb_matrix_get_hue(), rgb_matrix_get_sat(), data[0]);
             return true;
         case VIA_RGB_VALUE_EFFECT:
+            if (data[0] >= RGB_MATRIX_EFFECT_MAX) {
+                return false;
+            }
             if (data[0] == 0) {
                 rgb_matrix_disable_noeeprom();
             } else {
@@ -1053,7 +1147,7 @@ static void via_process_packet(uint8_t* data)
                 | ((uint32_t)data[4] << 8)
                 | (uint32_t)data[5];
             via_layout_options_set(opt);
-            via_mark_dirty(0x08);
+            via_mark_dirty(0x10);
         } else if (data[1] != VIA_VAL_DEVICE_INDICATION) {
             data[0] = VIA_ID_UNHANDLED;
         }
@@ -1068,8 +1162,11 @@ static void via_process_packet(uint8_t* data)
 
     case VIA_ID_DYNAMIC_KEYMAP_SET_KEYCODE: {
         uint16_t kc = ((uint16_t)data[4] << 8) | data[5];
-        via_dynamic_keymap_set_keycode(data[1], data[2], data[3], kc);
-        via_mark_dirty(0x01);
+        if (!via_dynamic_keymap_set_keycode(data[1], data[2], data[3], kc)) {
+            data[0] = VIA_ID_UNHANDLED;
+        } else {
+            via_mark_dirty(0x01);
+        }
         break;
     }
 
@@ -1097,6 +1194,9 @@ static void via_process_packet(uint8_t* data)
         break;
 
     case VIA_ID_EEPROM_RESET:
+#ifdef MACRO_STORAGE
+        via_macro_stop();
+#endif
         storage_keymap_reset_default();
         storage_macro_reset();
         via_layout_options_set(0);
@@ -1105,7 +1205,7 @@ static void via_process_packet(uint8_t* data)
 #elif defined(RGBLIGHT_ENABLE)
         eeconfig_update_rgblight_default();
 #endif
-        via_mark_dirty(0x01 | 0x04 | 0x08);
+        via_mark_dirty(0x01 | 0x04 | 0x08 | 0x10);
         break;
 
     case VIA_ID_DYNAMIC_KEYMAP_MACRO_GET_COUNT:
@@ -1144,12 +1244,19 @@ static void via_process_packet(uint8_t* data)
         if (sz > 28) {
             sz = 28;
         }
-        storage_write_data(STORAGE_MACRO, offset, sz, &data[4]);
-        via_mark_dirty(0x04);
+#ifdef MACRO_STORAGE
+        via_macro_stop();
+#endif
+        if (storage_write_data(STORAGE_MACRO, offset, sz, &data[4]) > 0) {
+            via_mark_dirty(0x04);
+        }
         break;
     }
 
     case VIA_ID_DYNAMIC_KEYMAP_MACRO_RESET:
+#ifdef MACRO_STORAGE
+        via_macro_stop();
+#endif
         storage_macro_reset();
         via_mark_dirty(0x04);
         break;
@@ -1175,8 +1282,9 @@ static void via_process_packet(uint8_t* data)
         if (sz > 28) {
             sz = 28;
         }
-        via_dynamic_keymap_set_buffer(offset, sz, &data[4]);
-        via_mark_dirty(0x01);
+        if (via_dynamic_keymap_set_buffer(offset, sz, &data[4])) {
+            via_mark_dirty(0x01);
+        }
         break;
     }
 

@@ -119,6 +119,7 @@ void KeyboardExtraUpload(uint8_t* packet, uint8_t len)
  */
 void ResponseConfigurePacket(uint8_t* packet, uint8_t len)
 {
+#ifdef VIA_ENABLE
     if (len > RAW_EPSIZE || !usb_state.is_ready || (USB_MIS_ST & bUMS_SUSPEND))
         return;
 
@@ -131,6 +132,21 @@ void ResponseConfigurePacket(uint8_t* packet, uint8_t len)
     UEP3_T_LEN = RAW_EPSIZE;
     UEP3_CTRL = UEP3_CTRL & ~MASK_UEP_T_RES | UEP_T_RES_ACK;
     IE_USB = 1;
+#else
+    if (len > 63 || !usb_state.is_ready || (USB_MIS_ST & bUMS_SUSPEND))
+        return;
+
+    IE_USB = 0;
+    usb_state.is_busy = true;
+    Ep3Buffer[64] = 0x3f; // packet id
+    memcpy(&Ep3Buffer[65], packet, len);
+    if (len < 63) {
+        memset(&Ep3Buffer[65 + len], 0, 63 - len);
+    }
+    UEP3_T_LEN = 64;
+    UEP3_CTRL = UEP3_CTRL & ~MASK_UEP_T_RES | UEP_T_RES_ACK;
+    IE_USB = 1;
+#endif
 }
 
 /**
@@ -163,6 +179,7 @@ static void DisableWatchDog()
  */
 void EP3_OUT()
 {
+#ifdef VIA_ENABLE
     if (USB_RX_LEN == 0)
         return;
 
@@ -180,6 +197,24 @@ void EP3_OUT()
         memset((uint8_t*)&Ep3Buffer[USB_RX_LEN], 0, RAW_EPSIZE - USB_RX_LEN);
     }
     uart_send_keymap((uint8_t*)Ep3Buffer, RAW_EPSIZE);
+#else
+    uint8_t payload_len;
+    uint8_t len;
+    if (USB_RX_LEN < 3)
+        return;
+    payload_len = Ep3Buffer[2];
+    if (payload_len > 60)
+        return;
+    len = payload_len + 2;
+    if (Ep3Buffer[1] == 0xF0 && len == 2) {
+        DisableWatchDog();
+        USB_CTRL = 0;
+        UDEV_CTRL = 0x80;
+        DelayMs(10);
+        isp_enter();
+    }
+    uart_send_keymap((uint8_t*)&Ep3Buffer[1], len);
+#endif
 }
 
 /**

@@ -208,7 +208,7 @@ void storage_macro_reset(void) { }
 #endif
 
 #ifdef CONFIG_STORAGE
-#define CONFIG_BLOCK_SIZE_WORD 8
+#define CONFIG_BLOCK_SIZE_WORD 4
 #define CONFIG_BLOCK_SIZE_BYTE CONFIG_BLOCK_SIZE_WORD * 4
 #define CONFIG_RECORD_KEY 0x0497
 
@@ -233,6 +233,13 @@ static void config_storage_init()
         }
     }
 }
+#endif
+
+#ifdef VIA_ENABLE
+#define VIA_LAYOUT_SIZE_WORD 1
+#define VIA_LAYOUT_RECORD_KEY 0x0498
+
+REGISTER_FDS_BLOCK(via_layout, VIA_LAYOUT_SIZE_WORD, VIA_LAYOUT_RECORD_KEY)
 #endif
 
 enum fds_op_type {
@@ -332,25 +339,59 @@ static void storage_callback_init()
 }
 
 /**
+ * @brief 将待重写记录加入 GC 队列（按记录指针去重，满则返回 false）
+ */
+static bool gc_queue_enqueue_unique(fds_record_t const* record, fds_record_desc_t* record_desc, enum fds_op_type type)
+{
+    if (!gc_queue_empty()) {
+        int idx = gc_queue_rear;
+        do {
+            if (gc_queue[idx].record == record) {
+                gc_queue[idx].type = type;
+                return true;
+            }
+            idx = (idx + 1) % gc_queue_size;
+        } while (idx != gc_queue_front);
+    }
+    if (gc_queue_full) {
+        return false;
+    }
+    struct fds_update_op item = {
+        .record = record,
+        .record_desc = record_desc,
+        .type = type
+    };
+    gc_queue_push(item);
+    return true;
+}
+
+/**
  * @brief 内部更新FDS的数据
  * 
  * @param record FDS 记录
  * @param record_desc FDS 记录描述。必须先调用 storage_read_inner 或其他函数生成此描述后才能调用此函数。
+ * @return true 写入成功或已可靠排入 GC 队列等待重试
+ * @return false 写入失败或队列已满，需要调用方保留脏标记稍后重试
  */
-static void storage_update_inner(fds_record_t const* record, fds_record_desc_t* record_desc)
+static bool storage_update_inner(fds_record_t const* record, fds_record_desc_t* record_desc)
 {
+    enum fds_op_type op = FDS_OP_UPDATE;
     ret_code_t err_code = fds_record_update(record_desc, record);
-    if (err_code == FDS_ERR_NO_SPACE_IN_FLASH) {
-        // 没有空间则GC
-        err_code = fds_gc();
-        struct fds_update_op item = {
-            .record = record,
-            .record_desc = record_desc,
-            .type = FDS_OP_UPDATE
-        };
-        // 将操作入队列，等待下一次执行
-        gc_queue_push(item);
+    if (err_code == FDS_ERR_NOT_FOUND) {
+        op = FDS_OP_WRITE;
+        err_code = fds_record_write(record_desc, record);
     }
+    if (err_code == NRF_SUCCESS) {
+        return true;
+    }
+    if (err_code == FDS_ERR_NO_SPACE_IN_FLASH) {
+        // 没有空间则尝试触发 GC，成功或 GC 正在进行中时入队等待 FDS_EVT_GC 重试
+        ret_code_t gc_err = fds_gc();
+        if (gc_err == NRF_SUCCESS || gc_err == FDS_ERR_BUSY) {
+            return gc_queue_enqueue_unique(record, record_desc, op);
+        }
+    }
+    return false;
 }
 
 /**
@@ -373,33 +414,34 @@ static void storage_read_inner(fds_record_t const* record, fds_record_desc_t* re
             memcpy((uint8_t*)record->data.p_data, flash_record.p_data, record->data.length_words * 4);
             fds_record_close(record_desc);
         } else {
-            // 大小不正常，尝试更新数据
+            // 大小变化时迁移兼容：先保留重叠字节再写回新长度，避免已有配置被清零
+            uint32_t copy_words = flash_record.p_header->length_words < record->data.length_words
+                ? flash_record.p_header->length_words
+                : record->data.length_words;
+            memset((uint8_t*)record->data.p_data, 0, record->data.length_words * 4);
+            if (copy_words > 0) {
+                memcpy((uint8_t*)record->data.p_data, flash_record.p_data, copy_words * 4);
+            }
             fds_record_close(record_desc);
             storage_update_inner(record, record_desc);
         }
     } else {
-        // 记录不存在，尝试新建一个
+        // 记录不存在，清空内存后尝试新建一个
+        memset((uint8_t*)record->data.p_data, 0, record->data.length_words * 4);
         ret_code_t code = fds_record_write(record_desc, record);
         if (code == FDS_ERR_NO_SPACE_IN_FLASH) {
-            // 没有空间则GC
-            code = fds_gc();
-            struct fds_update_op item = {
-                .record = record,
-                .record_desc = record_desc,
-                .type = FDS_OP_WRITE
-            };
-            // 将操作入队列，等待下一次执行
-            gc_queue_push(item);
+            ret_code_t gc_err = fds_gc();
+            if (gc_err == NRF_SUCCESS || gc_err == FDS_ERR_BUSY) {
+                gc_queue_enqueue_unique(record, record_desc, FDS_OP_WRITE);
+            }
         }
-        // 并删除原有数据
-        memset((uint8_t*)record->data.p_data, 0, record->data.length_words * 4);
     }
 }
 
 /**
  * @brief 读取存储的记录并写到内存（重置内存中的数据）
  * 
- * @param mask 要读取的记录mask。1: keymap, 2: fn, 4: macro, 8: config
+ * @param mask 要读取的记录mask。1: keymap, 2: fn, 4: macro, 8: config, 16: via_layout
  */
 void storage_read(uint8_t mask)
 {
@@ -422,6 +464,11 @@ void storage_read(uint8_t mask)
 #ifdef CONFIG_STORAGE
     if (mask & 0x08) {
         storage_read_inner(&config_record, &config_record_desc);
+    }
+#endif
+#ifdef VIA_ENABLE
+    if (mask & 0x10) {
+        storage_read_inner(&via_layout_record, &via_layout_record_desc);
     }
 #endif
 }
@@ -453,6 +500,11 @@ void storage_delete(uint8_t mask)
         fds_record_delete(&config_record_desc);
     }
 #endif
+#ifdef VIA_ENABLE
+    if (mask & 0x10) {
+        fds_record_delete(&via_layout_record_desc);
+    }
+#endif
 }
 
 /**
@@ -470,38 +522,54 @@ void storage_init()
 }
 
 /**
- * @brief 写存储模块记录
- * 
- * @param mask 要写出的记录mask。1: keymap, 2: fn, 4: macro, 8: config
- * @return true 操作成功
- * @return false 含有未定义的操作
+ * @brief 写存储模块记录，返回失败项掩码（0 表示全部成功或已排入 GC 重试队列）
+ *
+ * @param mask 要写出的记录mask。1: keymap, 2: fn, 4: macro, 8: config, 16: via_layout
+ * @return uint8_t 写入失败需要重试的记录掩码
  */
-bool storage_write(uint8_t mask)
+uint8_t storage_write_mask(uint8_t mask)
 {
-    bool success = true;
+    uint8_t failed = 0;
 
 #ifdef KEYMAP_STORAGE
-    if (mask & 0x01) {
-        storage_update_inner(&keymap_record, &keymap_record_desc);
+    if ((mask & 0x01) && !storage_update_inner(&keymap_record, &keymap_record_desc)) {
+        failed |= 0x01;
     }
 #endif
 #if defined(KEYMAP_STORAGE) && !defined(ACTIONMAP_ENABLE)
-    if (mask & 0x02) {
-        storage_update_inner(&fn_record, &fn_record_desc);
+    if ((mask & 0x02) && !storage_update_inner(&fn_record, &fn_record_desc)) {
+        failed |= 0x02;
     }
 #endif
 #ifdef MACRO_STORAGE
-    if (mask & 0x04) {
-        storage_update_inner(&macro_record, &macro_record_desc);
+    if ((mask & 0x04) && !storage_update_inner(&macro_record, &macro_record_desc)) {
+        failed |= 0x04;
     }
 #endif
 #ifdef CONFIG_STORAGE
-    if (mask & 0x08) {
-        storage_update_inner(&config_record, &config_record_desc);
+    if ((mask & 0x08) && !storage_update_inner(&config_record, &config_record_desc)) {
+        failed |= 0x08;
+    }
+#endif
+#ifdef VIA_ENABLE
+    if ((mask & 0x10) && !storage_update_inner(&via_layout_record, &via_layout_record_desc)) {
+        failed |= 0x10;
     }
 #endif
 
-    return success;
+    return failed;
+}
+
+/**
+ * @brief 写存储模块记录
+ * 
+ * @param mask 要写出的记录mask。1: keymap, 2: fn, 4: macro, 8: config, 16: via_layout
+ * @return true 全部写入成功或已排入 GC 队列
+ * @return false 存在写入失败项
+ */
+bool storage_write(uint8_t mask)
+{
+    return storage_write_mask(mask) == 0;
 }
 
 /**
@@ -538,6 +606,12 @@ static uint16_t storage_get_data_pointer(enum storage_type type, uint8_t** point
         return CONFIG_BLOCK_SIZE_WORD * 4;
         break;
 #endif
+#ifdef VIA_ENABLE
+    case STORAGE_VIA_LAYOUT:
+        *pointer = via_layout_block;
+        return VIA_LAYOUT_SIZE_WORD * 4;
+        break;
+#endif
     default:
         return 0;
     }
@@ -546,7 +620,7 @@ static uint16_t storage_get_data_pointer(enum storage_type type, uint8_t** point
 /**
  * @brief 读取内存中的数据
  * 
- * @param type 数据类型 0: keymap, 1: fn, 2: macro, 3: config
+ * @param type 数据类型 0: keymap, 1: fn, 2: macro, 3: config, 4: via_layout
  * @param offset 数据偏移量
  * @param len 数据长度
  * @param data 目标指针
@@ -557,10 +631,10 @@ uint16_t storage_read_data(enum storage_type type, uint16_t offset, uint16_t len
     uint8_t* pointer = 0;
     uint16_t size = storage_get_data_pointer(type, &pointer);
 
-    if (pointer == 0)
+    if (pointer == 0 || offset >= size || len == 0)
         return 0;
 
-    if (size < len + offset)
+    if (len > size - offset)
         len = size - offset;
 
     memcpy(data, &pointer[offset], len);
@@ -570,7 +644,7 @@ uint16_t storage_read_data(enum storage_type type, uint16_t offset, uint16_t len
 /**
  * @brief 将数据写到内存中
  * 
- * @param type 数据类型 0: keymap, 1: fn, 2: macro, 3: config
+ * @param type 数据类型 0: keymap, 1: fn, 2: macro, 3: config, 4: via_layout
  * @param offset 数据偏移量
  * @param len 数据长度
  * @param data 数据指针
@@ -581,10 +655,10 @@ uint16_t storage_write_data(enum storage_type type, uint16_t offset, uint16_t le
     uint8_t* pointer = 0;
     uint16_t size = storage_get_data_pointer(type, &pointer);
 
-    if (pointer == 0)
+    if (pointer == 0 || offset >= size || len == 0)
         return 0;
 
-    if (size < len + offset)
+    if (len > size - offset)
         len = size - offset;
 
     memcpy(&pointer[offset], data, len);

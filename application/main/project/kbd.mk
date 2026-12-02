@@ -24,7 +24,6 @@ SRC_FILES += $(APP_SRC_DIR)/keyboard/keyboard_matrix.c \
     $(APP_SRC_DIR)/keyboard/keyboard_led.c \
     $(APP_SRC_DIR)/keyboard/passkey.c \
     $(APP_SRC_DIR)/keyboard/data_storage.c \
-    $(APP_SRC_DIR)/protocol/via_protocol.c \
     $(APP_SRC_DIR)/keyboard/sleep_reason.c \
     $(APP_SRC_DIR)/keyboard/keyboard_evt.c \
     $(APP_SRC_DIR)/keyboard/keyboard_battery.c \
@@ -40,6 +39,13 @@ INC_FOLDERS += $(APP_SRC_DIR)/keyboard \
     $(APP_SRC_DIR)/tmk \
     $(APP_SRC_DIR)/protocol \
     $(APP_SRC_DIR)/ble
+
+ifeq (yes,$(strip $(VIA_ENABLE)))
+    OPT_DEFS += -DVIA_ENABLE
+    SRC_FILES += $(APP_SRC_DIR)/protocol/via_protocol.c
+else
+    SRC_FILES += $(APP_SRC_DIR)/protocol/hid_configuration.c
+endif
 
 # Version string
 VERSION := 11$(shell git log --abbrev-commit --pretty=oneline -1 | cut -c 1-6 || echo '000000')

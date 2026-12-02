@@ -20,8 +20,12 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include "keyboard_config.h"
 #include "util.h"
 
+#ifdef VIA_ENABLE
 #ifndef HID_CONFIG
 #define HID_CONFIG(code, config_section)
+#endif
+#else
+#include "hid_configuration.h"
 #endif
 
 #ifdef CONFIG_STORAGE

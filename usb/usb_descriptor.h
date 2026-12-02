@@ -206,14 +206,22 @@ uint8_t const ConfigDescriptor []=
     0x05,                               // bDescriptorType
     HID2_INEP_ADDR,                     // bEndpointAddress; bit7=1 for IN, bits 3-0=1 for ep1
     0x03,                               // bmAttributes, interrupt transfers
+#ifdef VIA_ENABLE
     RAW_EPSIZE, 0x00,                   // wMaxPacketSize, 32 bytes (VIA Raw HID)
+#else
+    0x40, 0x00,                         // wMaxPacketSize, 64 bytes
+#endif
     1,                                  // bInterval, ms
 
     0x07,                               // bLength
     0x05,                               // bDescriptorType
     HID2_OUTEP_ADDR,                    // bEndpointAddress; bit7=1 for IN, bits 3-0=1 for ep1
     0x03,                               // bmAttributes, interrupt transfers
+#ifdef VIA_ENABLE
     RAW_EPSIZE, 0x00,                   // wMaxPacketSize, 32 bytes (VIA Raw HID)
+#else
+    0x40, 0x00,                         // wMaxPacketSize, 64 bytes
+#endif
     1,                                  // bInterval, ms
 
 #ifdef ONBOARD_CMSIS_DAP
@@ -488,6 +496,7 @@ uint8_t const report_desc_HID1[]=
 
 uint8_t const report_desc_HID2[]=
 {
+#ifdef VIA_ENABLE
     0x06, 0x60, 0xFF,          // Usage Page (Vendor Defined 0xFF60 - QMK VIA Raw HID)
     0x09, 0x61,                // Usage (0x61)
     0xA1, 0x01,                // Collection (Application)
@@ -506,6 +515,26 @@ uint8_t const report_desc_HID2[]=
     0x75, 0x08,                //   Report Size (8)
     0x91, 0x02,                //   Output (Data, Variable, Absolute)
     0xC0                       // End Collection
+#else
+    0x06, 0x00, 0xff,          // Usage Page (Vendor Defined)
+    0x09, 0x01,                // Usage (Vendor Defined)
+    0xa1, 0x01,                // COLLECTION (Application)
+    0x85, 0x3f,                // Report ID (Vendor Defined)
+    0x95, MAX_PACKET_SIZE-1,   // Report Count
+    0x75, 0x08,                // Report Size
+    0x25, 0x01,                // Usage Maximum
+    0x15, 0x01,                // Usage Minimum
+    0x09, 0x01,                // Vendor Usage
+    0x81, 0x02,                // Input (Data,Var,Abs)
+    0x85, 0x3f,                // Report ID (Vendor Defined)
+    0x95, MAX_PACKET_SIZE-1,   // Report Count
+    0x75, 0x08,                // Report Size
+    0x25, 0x01,                // Usage Maximum
+    0x15, 0x01,                // Usage Minimum
+    0x09, 0x01,                // Vendor Usage
+    0x91, 0x02,                // Output (Data,Var,Abs)
+    0xc0                       // end Application Collection
+#endif
 };
 
 #ifdef ONBOARD_CMSIS_DAP

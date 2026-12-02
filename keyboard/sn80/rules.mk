@@ -18,3 +18,4 @@ RGB_MATRIX_ENABLE = yes     #启用WS2812 RGB矩阵灯
 # ROTARY_ENCODER = yes # 启用编码器
 # SSD1306_OLED = yes
 ACTIONMAP_ENABLE =yes
+VIA_ENABLE = yes

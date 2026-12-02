@@ -29,12 +29,14 @@ enum storage_type {
     STORAGE_KEYMAP, // Keymap
     STORAGE_FN, // Fn 区域
     STORAGE_MACRO, // 自定义宏
-    STORAGE_CONFIG // 配置区域
+    STORAGE_CONFIG, // 配置区域
+    STORAGE_VIA_LAYOUT // VIA 布局选项 (4B)
 };
 
 void storage_read(uint8_t mask);
 void storage_init(void);
 bool storage_write(uint8_t mask);
+uint8_t storage_write_mask(uint8_t mask);
 void storage_delete(uint8_t mask);
 uint16_t storage_read_data(enum storage_type type, uint16_t offset, uint16_t len, uint8_t* data);
 uint16_t storage_write_data(enum storage_type type, uint16_t offset, uint16_t len, uint8_t* data);
