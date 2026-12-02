@@ -23,6 +23,8 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #include "queue.h"
 #include "util.h"
 #include "nrf_sdh.h"
+#include "app_util_platform.h"
+#include "timer.h"
 
 // keymap
 #include "keymap.h"
@@ -236,7 +238,7 @@ static void config_storage_init()
 #endif
 
 #ifdef VIA_ENABLE
-#define VIA_LAYOUT_SIZE_WORD 1
+#define VIA_LAYOUT_SIZE_WORD 2
 #define VIA_LAYOUT_RECORD_KEY 0x0498
 
 REGISTER_FDS_BLOCK(via_layout, VIA_LAYOUT_SIZE_WORD, VIA_LAYOUT_RECORD_KEY)
@@ -255,6 +257,75 @@ struct fds_update_op {
 
 QUEUE(struct fds_update_op, gc_queue, 5);
 
+static volatile uint8_t s_pending_write_mask = 0;
+static volatile uint8_t s_failed_write_mask = 0;
+
+static uint8_t record_key_to_mask(uint16_t file_id, uint16_t key)
+{
+    if (file_id != FILE_ID) {
+        return 0;
+    }
+    switch (key) {
+#ifdef KEYMAP_STORAGE
+    case KEYMAP_RECORD_KEY:
+        return 0x01;
+#endif
+#if defined(KEYMAP_STORAGE) && !defined(ACTIONMAP_ENABLE)
+    case FN_RECORD_KEY:
+        return 0x02;
+#endif
+#ifdef MACRO_STORAGE
+    case MACRO_RECORD_KEY:
+        return 0x04;
+#endif
+#ifdef CONFIG_STORAGE
+    case CONFIG_RECORD_KEY:
+        return 0x08;
+#endif
+#ifdef VIA_ENABLE
+    case VIA_LAYOUT_RECORD_KEY:
+        return 0x10;
+#endif
+    default:
+        return 0;
+    }
+}
+
+static bool gc_queue_enqueue_unique_locked(fds_record_t const* record, fds_record_desc_t* record_desc, enum fds_op_type type)
+{
+    if (!gc_queue_empty()) {
+        int idx = gc_queue_rear;
+        do {
+            if (gc_queue[idx].record == record) {
+                gc_queue[idx].type = type;
+                return true;
+            }
+            idx = (idx + 1) % gc_queue_size;
+        } while (idx != gc_queue_front);
+    }
+    if (gc_queue_full) {
+        return false;
+    }
+    struct fds_update_op item = {
+        .record = record,
+        .record_desc = record_desc,
+        .type = type
+    };
+    gc_queue_push(item);
+    return true;
+}
+
+static void gc_queue_fail_all_locked(void)
+{
+    while (!gc_queue_empty()) {
+        struct fds_update_op* item = gc_queue_peek();
+        uint8_t bit = record_key_to_mask(item->record->file_id, item->record->key);
+        s_pending_write_mask &= (uint8_t)~bit;
+        s_failed_write_mask |= bit;
+        gc_queue_pop();
+    }
+}
+
 /**
  * @brief FDS操作回调
  * 
@@ -269,45 +340,87 @@ static void storage_callback(fds_evt_t const* p_evt)
         }
         break;
     case FDS_EVT_GC:
-        // GC完毕事件
-        if (p_evt->result == NRF_SUCCESS) {
-            ret_code_t err_code;
+        if (p_evt->result != NRF_SUCCESS) {
+            CRITICAL_REGION_ENTER();
+            gc_queue_fail_all_locked();
+            CRITICAL_REGION_EXIT();
+            break;
+        }
 
-            while (!gc_queue_empty()) {
-                struct fds_update_op* item = gc_queue_peek();
-                switch (item->type) {
-                case FDS_OP_UPDATE:
-                    err_code = fds_record_update(item->record_desc, item->record);
-                    break;
-                case FDS_OP_WRITE:
-                    err_code = fds_record_write(item->record_desc, item->record);
-                    break;
-                default:
-                    // 操作未定义，直接跳过
-                    err_code = NRF_SUCCESS;
-                    break;
+        while (true) {
+            struct fds_update_op item;
+            bool has_item = false;
+
+            CRITICAL_REGION_ENTER();
+            if (!gc_queue_empty()) {
+                item = *gc_queue_peek();
+                has_item = true;
+            }
+            CRITICAL_REGION_EXIT();
+
+            if (!has_item) {
+                break;
+            }
+
+            enum fds_op_type op = item.type;
+            ret_code_t err_code;
+            if (op == FDS_OP_UPDATE) {
+                err_code = fds_record_update(item.record_desc, item.record);
+                if (err_code == FDS_ERR_NOT_FOUND) {
+                    op = FDS_OP_WRITE;
+                    err_code = fds_record_write(item.record_desc, item.record);
                 }
-                if (err_code == NRF_SUCCESS) {
+            } else if (op == FDS_OP_WRITE) {
+                err_code = fds_record_write(item.record_desc, item.record);
+            } else {
+                err_code = NRF_SUCCESS;
+            }
+
+            if (err_code == NRF_SUCCESS) {
+                CRITICAL_REGION_ENTER();
+                if (!gc_queue_empty() && gc_queue_peek()->record == item.record) {
                     gc_queue_pop();
-                } else {
-                    // 没有空间了，尝试GC
-                    if (err_code == FDS_ERR_NO_SPACE_IN_FLASH) {
-                        fds_gc();
-                        break;
-                    }
-                    // 操作队列没有空间了，等会再说
-                    if (err_code == FDS_ERR_NO_SPACE_IN_QUEUES) {
-                        break;
-                        // todo: 等有空间再重新调用？
-                    }
                 }
+                CRITICAL_REGION_EXIT();
+            } else if (err_code == FDS_ERR_NO_SPACE_IN_FLASH) {
+                CRITICAL_REGION_ENTER();
+                if (!gc_queue_empty() && gc_queue_peek()->record == item.record) {
+                    gc_queue_peek()->type = op;
+                }
+                CRITICAL_REGION_EXIT();
+                ret_code_t gc_err = fds_gc();
+                if (gc_err != NRF_SUCCESS && gc_err != FDS_ERR_BUSY) {
+                    CRITICAL_REGION_ENTER();
+                    gc_queue_fail_all_locked();
+                    CRITICAL_REGION_EXIT();
+                }
+                break;
+            } else {
+                uint8_t bit = record_key_to_mask(item.record->file_id, item.record->key);
+                CRITICAL_REGION_ENTER();
+                if (!gc_queue_empty() && gc_queue_peek()->record == item.record) {
+                    gc_queue_pop();
+                }
+                s_pending_write_mask &= (uint8_t)~bit;
+                s_failed_write_mask |= bit;
+                CRITICAL_REGION_EXIT();
+                break;
             }
         }
         break;
     case FDS_EVT_UPDATE:
+    case FDS_EVT_WRITE: {
+        uint8_t bit = record_key_to_mask(p_evt->write.file_id, p_evt->write.record_key);
+        if (bit != 0) {
+            CRITICAL_REGION_ENTER();
+            s_pending_write_mask &= (uint8_t)~bit;
+            if (p_evt->result != NRF_SUCCESS) {
+                s_failed_write_mask |= bit;
+            }
+            CRITICAL_REGION_EXIT();
+        }
         break;
-    case FDS_EVT_WRITE:
-        break;
+    }
     default:
         break;
     }
@@ -339,42 +452,31 @@ static void storage_callback_init()
 }
 
 /**
- * @brief 将待重写记录加入 GC 队列（按记录指针去重，满则返回 false）
- */
-static bool gc_queue_enqueue_unique(fds_record_t const* record, fds_record_desc_t* record_desc, enum fds_op_type type)
-{
-    if (!gc_queue_empty()) {
-        int idx = gc_queue_rear;
-        do {
-            if (gc_queue[idx].record == record) {
-                gc_queue[idx].type = type;
-                return true;
-            }
-            idx = (idx + 1) % gc_queue_size;
-        } while (idx != gc_queue_front);
-    }
-    if (gc_queue_full) {
-        return false;
-    }
-    struct fds_update_op item = {
-        .record = record,
-        .record_desc = record_desc,
-        .type = type
-    };
-    gc_queue_push(item);
-    return true;
-}
-
-/**
  * @brief 内部更新FDS的数据
  * 
  * @param record FDS 记录
  * @param record_desc FDS 记录描述。必须先调用 storage_read_inner 或其他函数生成此描述后才能调用此函数。
  * @return true 写入成功或已可靠排入 GC 队列等待重试
- * @return false 写入失败或队列已满，需要调用方保留脏标记稍后重试
+ * @return false 仍在等待上一次异步写入/GC完成，或写入失败需要保留脏标记稍后重试
  */
 static bool storage_update_inner(fds_record_t const* record, fds_record_desc_t* record_desc)
 {
+    uint8_t bit = record_key_to_mask(record->file_id, record->key);
+    bool already_pending = false;
+
+    CRITICAL_REGION_ENTER();
+    if (bit != 0 && (s_pending_write_mask & bit) != 0) {
+        already_pending = true;
+    } else {
+        s_pending_write_mask |= bit;
+        s_failed_write_mask &= (uint8_t)~bit;
+    }
+    CRITICAL_REGION_EXIT();
+
+    if (already_pending) {
+        return false;
+    }
+
     enum fds_op_type op = FDS_OP_UPDATE;
     ret_code_t err_code = fds_record_update(record_desc, record);
     if (err_code == FDS_ERR_NOT_FOUND) {
@@ -385,12 +487,24 @@ static bool storage_update_inner(fds_record_t const* record, fds_record_desc_t* 
         return true;
     }
     if (err_code == FDS_ERR_NO_SPACE_IN_FLASH) {
-        // 没有空间则尝试触发 GC，成功或 GC 正在进行中时入队等待 FDS_EVT_GC 重试
         ret_code_t gc_err = fds_gc();
         if (gc_err == NRF_SUCCESS || gc_err == FDS_ERR_BUSY) {
-            return gc_queue_enqueue_unique(record, record_desc, op);
+            bool queued = false;
+            CRITICAL_REGION_ENTER();
+            queued = gc_queue_enqueue_unique_locked(record, record_desc, op);
+            if (!queued) {
+                s_pending_write_mask &= (uint8_t)~bit;
+                s_failed_write_mask |= bit;
+            }
+            CRITICAL_REGION_EXIT();
+            return queued;
         }
     }
+
+    CRITICAL_REGION_ENTER();
+    s_pending_write_mask &= (uint8_t)~bit;
+    s_failed_write_mask |= bit;
+    CRITICAL_REGION_EXIT();
     return false;
 }
 
@@ -427,14 +541,35 @@ static void storage_read_inner(fds_record_t const* record, fds_record_desc_t* re
         }
     } else {
         // 记录不存在，清空内存后尝试新建一个
+        uint8_t bit = record_key_to_mask(record->file_id, record->key);
         memset((uint8_t*)record->data.p_data, 0, record->data.length_words * 4);
+        CRITICAL_REGION_ENTER();
+        s_pending_write_mask |= bit;
+        s_failed_write_mask &= (uint8_t)~bit;
+        CRITICAL_REGION_EXIT();
+
         ret_code_t code = fds_record_write(record_desc, record);
+        if (code == NRF_SUCCESS) {
+            return;
+        }
         if (code == FDS_ERR_NO_SPACE_IN_FLASH) {
             ret_code_t gc_err = fds_gc();
             if (gc_err == NRF_SUCCESS || gc_err == FDS_ERR_BUSY) {
-                gc_queue_enqueue_unique(record, record_desc, FDS_OP_WRITE);
+                bool queued = false;
+                CRITICAL_REGION_ENTER();
+                queued = gc_queue_enqueue_unique_locked(record, record_desc, FDS_OP_WRITE);
+                if (!queued) {
+                    s_pending_write_mask &= (uint8_t)~bit;
+                    s_failed_write_mask |= bit;
+                }
+                CRITICAL_REGION_EXIT();
+                return;
             }
         }
+        CRITICAL_REGION_ENTER();
+        s_pending_write_mask &= (uint8_t)~bit;
+        s_failed_write_mask |= bit;
+        CRITICAL_REGION_EXIT();
     }
 }
 
@@ -570,6 +705,40 @@ uint8_t storage_write_mask(uint8_t mask)
 bool storage_write(uint8_t mask)
 {
     return storage_write_mask(mask) == 0;
+}
+
+uint8_t storage_take_failed_mask(void)
+{
+    uint8_t failed = 0;
+    CRITICAL_REGION_ENTER();
+    failed = s_failed_write_mask;
+    s_failed_write_mask = 0;
+    CRITICAL_REGION_EXIT();
+    return failed;
+}
+
+bool storage_is_busy(void)
+{
+    bool busy = false;
+    CRITICAL_REGION_ENTER();
+    busy = (s_pending_write_mask != 0) || !gc_queue_empty();
+    CRITICAL_REGION_EXIT();
+    return busy;
+}
+
+void storage_wait_idle(uint32_t timeout_ms)
+{
+    uint32_t start = timer_read32();
+    while (storage_is_busy() && timer_elapsed32(start) < timeout_ms) {
+#ifdef SOFTDEVICE_PRESENT
+        if (nrf_sdh_is_enabled()) {
+            sd_app_evt_wait();
+        } else
+#endif
+        {
+            __WFE();
+        }
+    }
 }
 
 /**

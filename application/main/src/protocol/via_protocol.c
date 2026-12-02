@@ -39,6 +39,10 @@
 #include "keymap.h"
 #endif
 #include "matrix.h"
+#ifdef MOUSEKEY_ENABLE
+#include "mousekey.h"
+#endif
+#include "report.h"
 #include "timer.h"
 
 #ifdef HAS_USB
@@ -148,7 +152,12 @@ static volatile uint8_t s_rx_tail = 0;
 static uint8_t s_dirty_mask = 0;
 static uint32_t s_dirty_deadline = 0;
 
-// 布局选项持久化（使用独立 FDS 记录 0x0498，不占用并破坏原有 config 块）
+// 布局选项与元信息持久化（使用独立 FDS 记录 0x0498，不占用并破坏原有 config 块）
+// bytes 0..3: layout_options (uint32 BE)
+// byte 4 bit0: VIA_META_FLAG_MACRO_FORMAT (0=旧版 TMK 宏格式, 1=VIA SendString 宏格式)
+#define VIA_META_FLAG_OFFSET 4
+#define VIA_META_FLAG_MACRO_FORMAT 0x01U
+
 static uint32_t via_layout_options_get(void)
 {
     uint8_t buf[4] = { 0 };
@@ -172,6 +181,25 @@ static void via_layout_options_set(uint32_t val)
     storage_write_data(STORAGE_VIA_LAYOUT, 0, 4, buf);
 }
 
+#ifdef MACRO_STORAGE
+static bool via_macro_is_via_format(void)
+{
+    uint8_t flags = 0;
+    if (storage_read_data(STORAGE_VIA_LAYOUT, VIA_META_FLAG_OFFSET, 1, &flags) == 1) {
+        return (flags & VIA_META_FLAG_MACRO_FORMAT) != 0;
+    }
+    return false;
+}
+#endif
+
+static void via_macro_set_via_format(void)
+{
+    uint8_t flags = 0;
+    storage_read_data(STORAGE_VIA_LAYOUT, VIA_META_FLAG_OFFSET, 1, &flags);
+    flags |= VIA_META_FLAG_MACRO_FORMAT;
+    storage_write_data(STORAGE_VIA_LAYOUT, VIA_META_FLAG_OFFSET, 1, &flags);
+}
+
 static void via_mark_dirty(uint8_t mask)
 {
     s_dirty_mask |= mask;
@@ -180,6 +208,14 @@ static void via_mark_dirty(uint8_t mask)
 
 static void via_flush_dirty_if_due(bool force)
 {
+    uint8_t async_failed = storage_take_failed_mask();
+    if (async_failed != 0) {
+        bool was_clean = (s_dirty_mask == 0);
+        s_dirty_mask |= async_failed;
+        if (was_clean) {
+            s_dirty_deadline = timer_read32() + VIA_SAVE_DEBOUNCE_MS;
+        }
+    }
     if (s_dirty_mask == 0) {
         return;
     }
@@ -402,6 +438,26 @@ static uint16_t tmk_action_to_via(action_t act)
             return QK_BOOTLOADER;
         }
         return 0x0000;
+    case ACT_MOUSEKEY:
+        if (act.key.code >= KC_MS_UP && act.key.code <= KC_MS_ACCEL2) {
+            return s_tmk_to_via_mouse[act.key.code - KC_MS_UP];
+        }
+        return 0x0000;
+    case ACT_USAGE:
+        if (act.usage.page == PAGE_SYSTEM) {
+            for (uint8_t kc = KC_SYSTEM_POWER; kc <= KC_SYSTEM_WAKE; kc++) {
+                if (KEYCODE2SYSTEM(kc) == act.usage.code) {
+                    return kc;
+                }
+            }
+        } else if (act.usage.page == PAGE_CONSUMER) {
+            for (uint8_t kc = KC_AUDIO_MUTE; kc <= KC_BRIGHTNESS_DEC; kc++) {
+                if (KEYCODE2CONSUMER(kc) == act.usage.code) {
+                    return s_tmk_to_via_media[kc - KC_AUDIO_MUTE];
+                }
+            }
+        }
+        return 0x0000;
     default:
         return 0x0000;
     }
@@ -420,6 +476,24 @@ static bool via_keycode_to_tmk(uint16_t via_kc, action_t* out_act)
         return true;
     }
     if (via_kc <= 0x00FF) {
+        if (via_kc >= 0x00A5 && via_kc <= 0x00BE) {
+#ifndef EXTRAKEY_ENABLE
+            return false;
+#endif
+        }
+        if (via_kc >= 0x00CD && via_kc <= 0x00DF) {
+#ifdef MOUSEKEY_ENABLE
+            uint8_t basic = KC_NO;
+            if (!via_basic_to_tmk((uint8_t)via_kc, &basic)) {
+                return false;
+            }
+            action_t mouse_act = ACTION_MOUSEKEY(basic);
+            *out_act = mouse_act;
+            return true;
+#else
+            return false;
+#endif
+        }
         uint8_t basic = KC_NO;
         if (!via_basic_to_tmk((uint8_t)via_kc, &basic)) {
             return false;
@@ -601,7 +675,7 @@ static bool via_dynamic_keymap_set_keycode(uint8_t layer, uint8_t row, uint8_t c
         raw = KC_NO;
     } else if (act.code == 0x0001) {
         raw = KC_TRNS;
-    } else if (act.kind.id == ACT_LMODS && act.key.mods == 0) {
+    } else if ((act.kind.id == ACT_LMODS && act.key.mods == 0) || act.kind.id == ACT_MOUSEKEY) {
         raw = act.key.code;
     } else {
         return false;
@@ -758,16 +832,40 @@ static void via_macro_track_up(uint8_t tmk_kc)
     }
 }
 
+static void via_macro_key_down(uint8_t tmk_kc)
+{
+#ifdef MOUSEKEY_ENABLE
+    if (IS_MOUSEKEY(tmk_kc)) {
+        mousekey_on(tmk_kc);
+        mousekey_send();
+        return;
+    }
+#endif
+    register_code(tmk_kc);
+}
+
+static void via_macro_key_up(uint8_t tmk_kc)
+{
+#ifdef MOUSEKEY_ENABLE
+    if (IS_MOUSEKEY(tmk_kc)) {
+        mousekey_off(tmk_kc);
+        mousekey_send();
+        return;
+    }
+#endif
+    unregister_code(tmk_kc);
+}
+
 static void via_macro_stop(void)
 {
     if (s_macro_releasing_tap && s_macro_tap_kc != KC_NO) {
-        unregister_code(s_macro_tap_kc);
+        via_macro_key_up(s_macro_tap_kc);
         if (s_macro_tap_shift) {
             unregister_code(KC_LSHIFT);
         }
     }
     while (s_macro_held_count > 0) {
-        unregister_code(s_macro_held_keys[--s_macro_held_count]);
+        via_macro_key_up(s_macro_held_keys[--s_macro_held_count]);
     }
     s_macro_releasing_tap = false;
     s_macro_tap_kc = KC_NO;
@@ -788,7 +886,7 @@ static void via_macro_timer_handler(void* p_context)
     }
 
     if (s_macro_releasing_tap) {
-        unregister_code(s_macro_tap_kc);
+        via_macro_key_up(s_macro_tap_kc);
         if (s_macro_tap_shift) {
             unregister_code(KC_LSHIFT);
         }
@@ -836,16 +934,16 @@ static void via_macro_timer_handler(void* p_context)
                 return;
             }
             if (sub == 0x01) {
-                register_code(tmk_kc);
+                via_macro_key_down(tmk_kc);
                 s_macro_tap_kc = tmk_kc;
                 s_macro_tap_shift = false;
                 s_macro_releasing_tap = true;
             } else if (sub == 0x02) {
                 via_macro_track_down(tmk_kc);
-                register_code(tmk_kc);
+                via_macro_key_down(tmk_kc);
             } else {
                 via_macro_track_up(tmk_kc);
-                unregister_code(tmk_kc);
+                via_macro_key_up(tmk_kc);
             }
         } else if (sub == 0x04) {
             // 4: delay ASCII decimal terminated by '|' or non-digit
@@ -899,6 +997,10 @@ static void via_macro_timer_handler(void* p_context)
 bool via_macro_play(uint8_t id)
 {
     if (id >= VIA_MACRO_COUNT) {
+        return false;
+    }
+    // 升级后若尚未通过 VIA 写入/重置过宏，继续交给旧版 macro_player 播放
+    if (!via_macro_is_via_format()) {
         return false;
     }
     if (macro_block[MAX_MACRO_SIZE - 1] != 0) {
@@ -1200,6 +1302,7 @@ static void via_process_packet(uint8_t* data)
         storage_keymap_reset_default();
         storage_macro_reset();
         via_layout_options_set(0);
+        via_macro_set_via_format();
 #ifdef RGB_MATRIX_ENABLE
         eeconfig_update_rgb_matrix_default();
 #elif defined(RGBLIGHT_ENABLE)
@@ -1234,7 +1337,11 @@ static void via_process_packet(uint8_t* data)
             sz = 28;
         }
         memset(&data[4], 0, 28);
-        storage_read_data(STORAGE_MACRO, offset, sz, &data[4]);
+#ifdef MACRO_STORAGE
+        if (via_macro_is_via_format()) {
+            storage_read_data(STORAGE_MACRO, offset, sz, &data[4]);
+        }
+#endif
         break;
     }
 
@@ -1246,10 +1353,18 @@ static void via_process_packet(uint8_t* data)
         }
 #ifdef MACRO_STORAGE
         via_macro_stop();
-#endif
+        if (!via_macro_is_via_format()) {
+            storage_macro_reset();
+            via_macro_set_via_format();
+            via_mark_dirty(0x10);
+        }
         if (storage_write_data(STORAGE_MACRO, offset, sz, &data[4]) > 0) {
             via_mark_dirty(0x04);
         }
+#else
+        (void)offset;
+        (void)sz;
+#endif
         break;
     }
 
@@ -1258,7 +1373,8 @@ static void via_process_packet(uint8_t* data)
         via_macro_stop();
 #endif
         storage_macro_reset();
-        via_mark_dirty(0x04);
+        via_macro_set_via_format();
+        via_mark_dirty(0x04 | 0x10);
         break;
 
     case VIA_ID_DYNAMIC_KEYMAP_GET_LAYER_COUNT:
@@ -1341,6 +1457,9 @@ static void via_event_handler(uint8_t event, void* arg)
         break;
     case USER_EVT_SLEEP:
         via_flush_dirty_if_due(true);
+        storage_wait_idle(500);
+        via_flush_dirty_if_due(true);
+        storage_wait_idle(500);
 #ifdef MACRO_STORAGE
         via_macro_stop();
 #endif
