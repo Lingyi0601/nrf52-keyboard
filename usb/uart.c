@@ -30,12 +30,19 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #define IS_CHARGING (PIN_CHARGING)
 #endif
 
-uart_state uart_rx_state;
-static uint8_t recv_len, pos;
+volatile uart_state uart_rx_state;
+static volatile uint8_t recv_len, pos;
 static uint8_t __XDATA volatile recv_buff[64];
 
-static bool uart_arrive_flag, last_success;
+static volatile bool uart_arrive_flag;
+static bool last_success;
 static uint8_t last_pos;
+#ifdef VIA_ENABLE
+static volatile uint8_t via_req_len = 0;
+static volatile bool via_req_pending = false;
+static uint8_t via_retry_ticks = 0;
+static uint8_t via_retry_count = 0;
+#endif
 
 /**
  * @brief 发送数据
@@ -107,19 +114,26 @@ static void uart_data_parser(void)
         uint8_t datalen = command & 0x7F;
         if (ResponseConfigurePacket(&recv_buff[1], datalen)) {
             last_success = true;
+#ifdef VIA_ENABLE
+            via_req_pending = false;
+            via_retry_ticks = 0;
+            via_retry_count = 0;
+#endif
         }
     } else if (command >= 0x40) {
         uint8_t index = recv_buff[1];
         uint8_t kplen = (command & 0x3F);
         if (index == 0) {
             // 通常键盘数据包
-            KeyboardGenericUpload(&recv_buff[2], kplen);
-            last_success = true;
+            if (KeyboardGenericUpload(&recv_buff[2], kplen)) {
+                last_success = true;
+            }
         } else {
             // 附加数据包
             // 发过来的包的id和reportID一致，不用处理
-            KeyboardExtraUpload(&recv_buff[1], kplen + 1);
-            last_success = true;
+            if (KeyboardExtraUpload(&recv_buff[1], kplen + 1)) {
+                last_success = true;
+            }
         }
     }
 }
@@ -160,7 +174,12 @@ void uart_check()
     // UART接收超时强制退出（5ms 无新字节则复位）
     if (uart_rx_state == STATE_DATA && last_pos == pos) {
         if (++rx_idle_ticks >= 5) {
-            uart_rx_state = STATE_IDLE;
+            IE_UART1 = 0;
+            if (uart_rx_state == STATE_DATA && last_pos == pos) {
+                uart_rx_state = STATE_IDLE;
+                pos = 0;
+            }
+            IE_UART1 = 1;
             rx_idle_ticks = 0;
         }
     } else {
@@ -179,16 +198,37 @@ void uart_check()
         busy_ticks = 0;
     }
 
-    // UART数据接收完毕，准备解析
+    // UART数据接收完毕，准备解析（先解析再清标志，防止 ISR 覆盖 recv_buff）
     if (uart_arrive_flag) {
-        uart_arrive_flag = false;
         uart_data_parser();
+        uart_arrive_flag = false;
     }
 
+#ifdef VIA_ENABLE
+    if (via_req_pending && send_len == 0) {
+        if (++via_retry_ticks >= 100) {
+            via_retry_ticks = 0;
+            if (via_retry_count < 3 && via_req_len > 0) {
+                IE_USB = 0;
+                if (send_len == 0) {
+                    send_len = via_req_len;
+                    UEP3_CTRL = (UEP3_CTRL & ~MASK_UEP_R_RES) | UEP_R_RES_NAK;
+                    via_retry_count++;
+                }
+                IE_USB = 1;
+            } else {
+                via_req_pending = false;
+            }
+        }
+    } else {
+        via_retry_ticks = 0;
+    }
+#endif
+
     // 当前不在接收数据
-    if (uart_rx_state == STATE_IDLE) {
-        if (last_success) {
-            // 优先确认上一包已成功收下，促使 nRF52 立即出队，避免高并发时被下一轮轮询阻塞
+    if (uart_rx_state == STATE_IDLE && !uart_arrive_flag) {
+        if (last_success && !usb_state.is_busy) {
+            // 仅在 USB 空闲时确认上一包成功收下，确保先让 nRF52 出队，再允许下一包下发
             uart_send_status();
             last_success = false;
         } else if (led_pending) {
@@ -199,7 +239,8 @@ void uart_check()
             uart_tx(led_cmd);
         } else if (send_len > 0) {
             // 有等待发送的数据则发送数据
-            for (uint8_t i = 0; i < send_len; i++) {
+            uint8_t tx_len = send_len;
+            for (uint8_t i = 0; i < tx_len; i++) {
                 uart_tx(send_buff[i]);
             }
             IE_USB = 0;
@@ -229,6 +270,10 @@ void uart_recv(void)
      *     len  buf[0] buf[1]  ... Buf[Len-1]
      */
     uint8_t data = uart_rx();
+
+    if (uart_arrive_flag) {
+        return;
+    }
 
     switch (uart_rx_state) {
     case STATE_IDLE:
@@ -286,4 +331,10 @@ void uart_send_keymap(uint8_t* data, uint8_t len)
 
     send_buff[len + 1] = checksum(send_buff, len + 1);
     send_len = len + 2; // cmd + sum
+#ifdef VIA_ENABLE
+    via_req_len = len + 2;
+    via_req_pending = true;
+    via_retry_ticks = 0;
+    via_retry_count = 0;
+#endif
 }

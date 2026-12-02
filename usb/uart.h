@@ -35,6 +35,6 @@ typedef enum
     STATE_DATA, // 正在接收数据
 } uart_state;
 
-extern uart_state uart_rx_state;
+extern volatile uart_state uart_rx_state;
 
 extern bool usb_evt;

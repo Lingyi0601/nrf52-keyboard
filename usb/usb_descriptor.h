@@ -190,7 +190,11 @@ uint8_t const ConfigDescriptor []=
     0x03,                               // bInterfaceClass: 3 = HID Device
     0,                                  // bInterfaceSubClass:
     0,                                  // bInterfaceProtocol:
+#ifdef VIA_ENABLE
+    STRING_DESCRIPTOR_DEVICE,           // iInterface: reuse PRODUCT ("Sn80") for VIA Raw HID
+#else
     STRING_DESCRIPTOR_INTERFACE_2,      // iInterface:
+#endif
 
     // HID DESCRIPTOR (9 bytes)
     0x09,                                 // bLength of HID descriptor
@@ -317,6 +321,12 @@ const uint8_t InterfaceStringDesc[] = {
     'K',0x00,'e',0x00,'y',0x00,' ',0x00,'S',0x00,'u',0x00,
     'p',0x00,'p',0x00,'o',0x00,'r',0x00,'t',0x00,
 
+#ifdef VIA_ENABLE
+    // String index6, Interface String
+    16,        // Length of this string descriptor
+    3,        // bDescriptorType
+    'R',0x00,'a',0x00,'w',0x00,' ',0x00,'H',0x00,'I',0x00,'D',0x00,
+#else
     // String index7, Interface String
     40,        // Length of this string descriptor
     3,        // bDescriptorType
@@ -324,6 +334,7 @@ const uint8_t InterfaceStringDesc[] = {
     ' ',0x00,'C',0x00,'o',0x00,'n',0x00,'f',0x00,'i',0x00,
     'g',0x00,'u',0x00,'r',0x00,'a',0x00,'t',0x00,'o',0x00,
     'r',0x00,
+#endif
 #ifdef ONBOARD_CMSIS_DAP
     // String index 7, Interface String
     20,     // Length of this string descriptor

@@ -332,6 +332,10 @@ static void uart_evt_handler(app_uart_evt_t* p_app_uart_event)
     //    app_uart_close();
     //    uart_init_hardware();
     //    break;
+    case APP_UART_COMMUNICATION_ERROR:
+        recv_index = 0;
+        recv_len = 0;
+        break;
     case APP_UART_FIFO_ERROR:
         app_uart_flush();
         recv_index = 0;

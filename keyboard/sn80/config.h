@@ -29,7 +29,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #define PRODUCT_ID 0x0111 /* USB PID */
 #define CONF_VENDOR_ID 0x0601 /* 配置项目内显示的VendorID */
 #define CONF_PRODUCT_ID 0x0111 /* 配置项目内显示的ProductID */
-#define DEVICE_VER 0x0001 /* 硬件版本 */
+#define DEVICE_VER 0x0002 /* 硬件版本 */
 #define MANUFACTURER "Lin" /* 硬件制造商，用于蓝牙显示 */
 #define PRODUCT "Sn80" /* 硬件名词，用于蓝牙显示 */
 // #define MACADDR_SEPRATOR ' ' /* 蓝牙名称后地址的分隔符。若不设置则不显示蓝牙名称后面的地址 */

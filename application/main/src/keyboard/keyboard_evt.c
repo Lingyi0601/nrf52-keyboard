@@ -23,6 +23,7 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #include "passkey.h"
 #include "power_save.h"
 #include "sleep_reason.h"
+#include "app_util_platform.h"
 #include <stdlib.h>
 
 #include "queue.h"
@@ -57,10 +58,20 @@ QUEUE(struct event_data, events, MAX_KBD_EVT_COUNT)
  */
 void execute_event()
 {
-    while (!events_empty()) {
-        struct event_data* pt = events_peek();
-        events_pop();
-        external_event_handler(pt->event, pt->arg);
+    while (true) {
+        struct event_data item;
+        bool has_item = false;
+        CRITICAL_REGION_ENTER();
+        if (!events_empty()) {
+            item = *events_peek();
+            events_pop();
+            has_item = true;
+        }
+        CRITICAL_REGION_EXIT();
+        if (!has_item) {
+            break;
+        }
+        external_event_handler(item.event, item.arg);
     }
 }
 
@@ -83,7 +94,9 @@ void trig_event(enum user_event event, void* arg)
             .arg = arg,
             .event = event,
         };
+        CRITICAL_REGION_ENTER();
         events_push(item);
+        CRITICAL_REGION_EXIT();
     }
 }
 

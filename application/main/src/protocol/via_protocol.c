@@ -150,7 +150,7 @@ static volatile uint8_t s_rx_tail = 0;
 // 延迟落盘状态（500ms 防抖）
 #define VIA_SAVE_DEBOUNCE_MS 500
 static uint8_t s_dirty_mask = 0;
-static uint32_t s_dirty_deadline = 0;
+static uint32_t s_dirty_tick = 0;
 
 // 布局选项与元信息持久化（使用独立 FDS 记录 0x0498，不占用并破坏原有 config 块）
 // bytes 0..3: layout_options (uint32 BE)
@@ -203,7 +203,7 @@ static void via_macro_set_via_format(void)
 static void via_mark_dirty(uint8_t mask)
 {
     s_dirty_mask |= mask;
-    s_dirty_deadline = timer_read32() + VIA_SAVE_DEBOUNCE_MS;
+    s_dirty_tick = timer_read32();
 }
 
 static void via_flush_dirty_if_due(bool force)
@@ -213,17 +213,17 @@ static void via_flush_dirty_if_due(bool force)
         bool was_clean = (s_dirty_mask == 0);
         s_dirty_mask |= async_failed;
         if (was_clean) {
-            s_dirty_deadline = timer_read32() + VIA_SAVE_DEBOUNCE_MS;
+            s_dirty_tick = timer_read32();
         }
     }
     if (s_dirty_mask == 0) {
         return;
     }
-    if (force || timer_expired32(timer_read32(), s_dirty_deadline)) {
+    if (force || timer_elapsed32(s_dirty_tick) >= VIA_SAVE_DEBOUNCE_MS) {
         uint8_t failed = storage_write_mask(s_dirty_mask);
         s_dirty_mask = failed;
         if (failed != 0) {
-            s_dirty_deadline = timer_read32() + VIA_SAVE_DEBOUNCE_MS;
+            s_dirty_tick = timer_read32();
         }
     }
 }
@@ -1426,33 +1426,38 @@ void via_rx_enqueue_isr(const uint8_t* data, uint8_t len)
     trig_event(USER_EVT_VIA_RX, NULL);
 }
 
+static void via_drain_rx_queue(void)
+{
+    uint8_t pkt[VIA_RAW_EPSIZE];
+    while (true) {
+        bool has_item = false;
+        CRITICAL_REGION_ENTER();
+        if (s_rx_tail != s_rx_head) {
+            memcpy(pkt, s_rx_queue[s_rx_tail], VIA_RAW_EPSIZE);
+            s_rx_tail = (uint8_t)((s_rx_tail + 1U) % VIA_RX_QUEUE_DEPTH);
+            has_item = true;
+        }
+        CRITICAL_REGION_EXIT();
+
+        if (!has_item) {
+            break;
+        }
+        via_process_packet(pkt);
+#ifdef HAS_USB
+        uart_send_conf(VIA_RAW_EPSIZE, pkt);
+#endif
+    }
+}
+
 static void via_event_handler(uint8_t event, void* arg)
 {
     (void)arg;
     switch (event) {
-    case USER_EVT_VIA_RX: {
-        uint8_t pkt[VIA_RAW_EPSIZE];
-        while (true) {
-            bool has_item = false;
-            CRITICAL_REGION_ENTER();
-            if (s_rx_tail != s_rx_head) {
-                memcpy(pkt, s_rx_queue[s_rx_tail], VIA_RAW_EPSIZE);
-                s_rx_tail = (uint8_t)((s_rx_tail + 1U) % VIA_RX_QUEUE_DEPTH);
-                has_item = true;
-            }
-            CRITICAL_REGION_EXIT();
-
-            if (!has_item) {
-                break;
-            }
-            via_process_packet(pkt);
-#ifdef HAS_USB
-            uart_send_conf(VIA_RAW_EPSIZE, pkt);
-#endif
-        }
+    case USER_EVT_VIA_RX:
+        via_drain_rx_queue();
         break;
-    }
     case USER_EVT_TICK:
+        via_drain_rx_queue();
         via_flush_dirty_if_due(false);
         break;
     case USER_EVT_SLEEP:

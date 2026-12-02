@@ -67,23 +67,28 @@ static INTERRUPT_USING(DeviceInterrupt, INT_NO_USB, 1) //USB中断服务程序,�
  * @param packet 数据包
  * @param len 长度。必须是8
  */
-void KeyboardGenericUpload(uint8_t* packet, uint8_t len)
+bool KeyboardGenericUpload(uint8_t* packet, uint8_t len)
 {
     if (len != 8 || !usb_state.is_ready)
-        return;
+        return false;
     if (USB_MIS_ST & bUMS_SUSPEND) {
         if (usb_state.remote_wake) {
             CH554USBDevWakeup();
         }
-        return;
+        return false;
     }
 
     IE_USB = 0;
+    if (usb_state.is_busy) {
+        IE_USB = 1;
+        return false;
+    }
     usb_state.is_busy = true;
     memcpy(&Ep1Buffer[64], packet, len);
     UEP1_T_LEN = len;
     UEP1_CTRL = UEP1_CTRL & ~MASK_UEP_T_RES | UEP_T_RES_ACK;
     IE_USB = 1;
+    return true;
 }
 
 /**
@@ -92,23 +97,28 @@ void KeyboardGenericUpload(uint8_t* packet, uint8_t len)
  * @param packet 数据包，第一个byte为ID
  * @param len 长度
  */
-void KeyboardExtraUpload(uint8_t* packet, uint8_t len)
+bool KeyboardExtraUpload(uint8_t* packet, uint8_t len)
 {
     if (len > 64 || !usb_state.is_ready)
-        return;
+        return false;
     if (USB_MIS_ST & bUMS_SUSPEND) {
         if (usb_state.remote_wake) {
             CH554USBDevWakeup();
         }
-        return;
+        return false;
     }
 
     IE_USB = 0;
+    if (usb_state.is_busy) {
+        IE_USB = 1;
+        return false;
+    }
     usb_state.is_busy = true;
     memcpy(Ep2Buffer, packet, len);
     UEP2_T_LEN = len;
     UEP2_CTRL = UEP2_CTRL & ~MASK_UEP_T_RES | UEP_T_RES_ACK;
     IE_USB = 1;
+    return true;
 }
 
 /**
@@ -120,10 +130,14 @@ void KeyboardExtraUpload(uint8_t* packet, uint8_t len)
 bool ResponseConfigurePacket(uint8_t* packet, uint8_t len)
 {
 #ifdef VIA_ENABLE
-    if (len > RAW_EPSIZE || !usb_state.is_ready || (USB_MIS_ST & bUMS_SUSPEND) || usb_state.is_busy)
+    if (len > RAW_EPSIZE || !usb_state.is_ready || (USB_MIS_ST & bUMS_SUSPEND))
         return false;
 
     IE_USB = 0;
+    if (usb_state.is_busy) {
+        IE_USB = 1;
+        return false;
+    }
     usb_state.is_busy = true;
     memcpy(&Ep3Buffer[64], packet, len);
     if (len < RAW_EPSIZE) {
@@ -134,10 +148,14 @@ bool ResponseConfigurePacket(uint8_t* packet, uint8_t len)
     IE_USB = 1;
     return true;
 #else
-    if (len > 63 || !usb_state.is_ready || (USB_MIS_ST & bUMS_SUSPEND) || usb_state.is_busy)
+    if (len > 63 || !usb_state.is_ready || (USB_MIS_ST & bUMS_SUSPEND))
         return false;
 
     IE_USB = 0;
+    if (usb_state.is_busy) {
+        IE_USB = 1;
+        return false;
+    }
     usb_state.is_busy = true;
     Ep3Buffer[64] = 0x3f; // packet id
     memcpy(&Ep3Buffer[65], packet, len);
