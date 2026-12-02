@@ -19,6 +19,7 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #include "../config/keyboard_config.h"
 #include "app_error.h"
 #include "app_uart.h"
+#include "app_util_platform.h"
 #include "nrf.h"
 #include "nrf_gpio.h"
 #include "nrfx_uart.h"
@@ -63,6 +64,45 @@ struct usb_status {
 static struct usb_status status;
 
 MIXED_QUEUE(uint8_t, uart_queue, QUEUE_SIZE);
+
+static bool uart_q_empty(void)
+{
+    bool empty;
+    CRITICAL_REGION_ENTER();
+    empty = uart_queue_empty();
+    CRITICAL_REGION_EXIT();
+    return empty;
+}
+
+static void uart_q_enqueue(uint8_t len, uint8_t* data)
+{
+    CRITICAL_REGION_ENTER();
+    uart_queue_enqueue(len, data);
+    CRITICAL_REGION_EXIT();
+}
+
+static void uart_q_dequeue(void)
+{
+    CRITICAL_REGION_ENTER();
+    uart_queue_dequeue();
+    CRITICAL_REGION_EXIT();
+}
+
+static uint8_t uart_q_peek(uint8_t* data)
+{
+    uint8_t len;
+    CRITICAL_REGION_ENTER();
+    len = uart_queue_peek(data);
+    CRITICAL_REGION_EXIT();
+    return len;
+}
+
+static void uart_q_clear(void)
+{
+    CRITICAL_REGION_ENTER();
+    uart_queue_clear();
+    CRITICAL_REGION_EXIT();
+}
 
 /**
  * @brief 计算校验值
@@ -111,22 +151,31 @@ static void send_event(enum user_event event, uint8_t arg)
  */
 static void set_state(bool host, bool charge_full, bool protocol)
 {
-    if ((status.state == UART_STATE_INITED) || host != status.host_connected) {
-        status.host_connected = host;
+    bool first_init = (status.state == UART_STATE_INITED);
+    bool host_changed = (host != status.host_connected);
+    bool charge_changed = (charge_full != status.charging_full);
+    bool proto_changed = (protocol != status.usb_protocol);
+
+    // 必须先更新状态再派发事件，否则首次插入时 usb_working() 仍返回 false 导致 NKRO 失效
+    if (first_init) {
+        status.state = UART_STATE_WORKING;
+    }
+    status.host_connected = host;
+    status.charging_full = charge_full;
+    status.usb_protocol = protocol;
+
+    if (first_init || host_changed) {
         send_event(USER_EVT_USB, host ? (status.usb_disable ? USB_NOT_WORKING : USB_WORKING) : USB_NO_HOST);
     }
 #ifdef PIN_CHARGING
-    if ((status.state == UART_STATE_INITED) || charge_full != status.charging_full) {
-        status.charging_full = charge_full;
+    if (first_init || charge_changed) {
         send_event(USER_EVT_CHARGE, status.charging_full ? BATT_CHARGED : BATT_CHARGING);
     }
+#else
+    (void)charge_changed;
 #endif
-    if ((status.state == UART_STATE_INITED) || status.usb_protocol != protocol) {
-        status.usb_protocol = protocol;
+    if (first_init || proto_changed) {
         send_event(USER_EVT_PROTOCOL, protocol && usb_working() ? HID_REPORT_PROTOCOL : HID_BOOT_PROTOCOL);
-    }
-    if (status.state == UART_STATE_INITED) {
-        status.state = UART_STATE_WORKING;
     }
 }
 
@@ -158,9 +207,14 @@ static void uart_on_recv()
         recv_buf[recv_index] = buff;
         if (!recv_index) {
             if (buff >= 0x80) { // 配置下发
-                recv_len = buff - 0x80 + 2; // CMD 和 SUM 各占 1 byte
-                if (recv_len > 2) // 如果是只有命令的包，则忽略
+                uint8_t packet_len = buff - 0x80 + 2; // CMD 和 SUM 各占 1 byte
+                if (packet_len > 2 && packet_len <= sizeof(recv_buf)) {
+                    recv_len = packet_len;
                     recv_index++;
+                } else {
+                    recv_len = 0;
+                    recv_index = 0;
+                }
             } else if (buff >= 0x20) { // led
                 keyboard_led_val_usb = buff & 0x1F; // 5bit
             } else if (buff >= 0x10) { // status
@@ -174,12 +228,12 @@ static void uart_on_recv()
 
                 // 成功接收，出队。
                 if (success) {
-                    uart_queue_dequeue();
+                    uart_q_dequeue();
                 }
                 // 尝试发送下一个
-                if (!uart_queue_empty()) {
+                if (!uart_q_empty()) {
                     uint8_t data[64];
-                    uint8_t len = uart_queue_peek(data);
+                    uint8_t len = uart_q_peek(data);
                     uart_send(data, len);
                 }
                 status.uart_checked = true;
@@ -188,12 +242,14 @@ static void uart_on_recv()
             recv_index++;
             if (recv_index >= recv_len) {
                 recv_index = 0;
-                uint8_t sum = checksum(recv_buf, recv_len - 1);
-                if (sum == recv_buf[recv_len - 1]) {
-                    // U_CMD H_CMD H_LEN H_DAT... U_SUM
-                    hid_on_recv(recv_buf[1], recv_len - 4, &recv_buf[3]);
-                } else {
-                    hid_response_generic(HID_RESP_UART_CHECKSUM_ERROR);
+                if (recv_len >= 4 && recv_len <= sizeof(recv_buf)) {
+                    uint8_t sum = checksum(recv_buf, recv_len - 1);
+                    if (sum == recv_buf[recv_len - 1]) {
+                        // U_CMD H_CMD H_LEN H_DAT... U_SUM
+                        hid_on_recv(recv_buf[1], recv_len - 4, &recv_buf[3]);
+                    } else {
+                        hid_response_generic(HID_RESP_UART_CHECKSUM_ERROR);
+                    }
                 }
                 recv_len = 0;
             }
@@ -207,7 +263,9 @@ static void uart_on_recv()
  */
 static void uart_to_idle()
 {
-    uart_queue_clear();
+    uart_q_clear();
+    recv_index = 0;
+    recv_len = 0;
     app_uart_close();
 #ifndef UART_DET
     nrf_gpio_cfg_input(UART_RXD, NRF_GPIO_PIN_PULLDOWN);
@@ -321,7 +379,7 @@ void usb_send(uint8_t index, uint8_t len, uint8_t* pattern)
     memcpy(&data[2], pattern, len);
     data[len + 2] = checksum(data, len + 2);
 
-    uart_queue_enqueue(len + 3, data);
+    uart_q_enqueue(len + 3, data);
 }
 
 /**
@@ -336,7 +394,7 @@ void uart_send_conf(uint8_t len, uint8_t* data)
     buff[0] = 0x80 + len;
     memcpy(&buff[1], data, len);
     buff[len + 1] = checksum(buff, len + 1);
-    uart_queue_enqueue(len + 2, buff);
+    uart_q_enqueue(len + 2, buff);
 }
 
 APP_TIMER_DEF(uart_check_timer);
@@ -385,9 +443,15 @@ void usb_comm_sleep_prepare()
 {
     uart_to_idle();
 #ifdef UART_DET
-    nrf_gpio_cfg_sense_input(UART_DET, NRF_GPIO_PIN_PULLUP, NRF_GPIO_PIN_SENSE_LOW);
+    nrf_gpio_cfg_input(UART_DET, NRF_GPIO_PIN_PULLUP);
+    // 仅在未插线时配置 SENSE 唤醒，插线状态下避免被 CH554 电平立即唤醒
+    if (nrf_gpio_pin_read(UART_DET) != 0) {
+        nrf_gpio_cfg_sense_input(UART_DET, NRF_GPIO_PIN_PULLUP, NRF_GPIO_PIN_SENSE_LOW);
+    }
 #else
-    nrf_gpio_cfg_sense_input(UART_RXD, NRF_GPIO_PIN_PULLDOWN, NRF_GPIO_PIN_SENSE_HIGH);
+    if (nrf_gpio_pin_read(UART_RXD) == 0) {
+        nrf_gpio_cfg_sense_input(UART_RXD, NRF_GPIO_PIN_PULLDOWN, NRF_GPIO_PIN_SENSE_HIGH);
+    }
 #endif
 }
 
@@ -420,7 +484,7 @@ static uint8_t usb_get_keyboard_led()
  */
 static struct host_driver usb_driver = {
     .keyboard_leds = &usb_get_keyboard_led,
-    .queue_empty = &uart_queue_empty,
+    .queue_empty = &uart_q_empty,
     .send_packet = &usb_send,
     .driver_working = &usb_working,
 };
