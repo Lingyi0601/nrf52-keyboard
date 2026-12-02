@@ -43,8 +43,8 @@ uint8_t getSerial(char* str)
     uint8_t i = 0;
     for (uint16_t addr = 0x3FFC; addr <= 0x3FFF; addr++) {
         uint16_t se = (uint16_t)(*((const uint8_t __CODE*)(addr)));
-        str[i++] = itoa[(se >> 4) % 0xF];
-        str[i++] = itoa[(se >> 0) % 0xF];
+        str[i++] = itoa[(se >> 4) & 0x0F];
+        str[i++] = itoa[(se >> 0) & 0x0F];
     }
     return i;
 }
@@ -56,9 +56,9 @@ static uint8_t fillSerial()
 
     for (uint16_t addr = 0x3FFC; addr <= 0x3FFF; addr++) {
         uint16_t se = (uint16_t)(*((const uint8_t __CODE*)(addr)));
-        descBuffer[i++] = itoa[(se >> 4) % 0xF];
+        descBuffer[i++] = itoa[(se >> 4) & 0x0F];
         descBuffer[i++] = 0x00;
-        descBuffer[i++] = itoa[(se >> 0) % 0xF];
+        descBuffer[i++] = itoa[(se >> 0) & 0x0F];
         descBuffer[i++] = 0x00;
     }
 
@@ -139,7 +139,7 @@ uint8_t GetUsbDescriptor(uint8_t type1, uint8_t type2, uint8_t index, uint8_t** 
         return getStringDescriptor(type2, strPtr);
     /**< HID 报告描述符 */
     case 0x22:
-        if (index < sizeof(ReportDescriptor)) {
+        if (index < (sizeof(ReportDescriptor) / sizeof(ReportDescriptor[0]))) {
             *strPtr = ReportDescriptor[index].pointer;
             return ReportDescriptor[index].length;
         } else {

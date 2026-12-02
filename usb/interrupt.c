@@ -96,6 +96,9 @@ static void UsbBusResetEventHandler()
 
     // 重置状态
     usb_state.is_ready = false;
+    usb_state.is_busy = false;
+    usb_state.is_sleep = false;
+    usb_state.remote_wake = false;
     usb_state.protocol = true;
     usb_state.setup_state = SETUP_IDLE;
 }

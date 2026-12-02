@@ -55,6 +55,7 @@ volatile uint8_t __XDATA Ep3Buffer[MAX_PACKET_SIZE * 2]; //端点3 IN缓冲区,�
 
 static uint8_t DataInLen, UsbConfig, UsbAddr;
 static uint8_t* pDataIn;
+static uint8_t ep0_out_req = 0;
 
 // USB 状态
 union UsbState usb_state = {
@@ -100,7 +101,14 @@ void EP0_OUT()
         usb_state.setup_state = SETUP_IDLE;
         break;
     case SETUP_DATA_OUT:
-        // 似乎没有下传的数据
+        if (ep0_out_req == 0x09 && USB_RX_LEN >= 1) {
+            Ep1Buffer[0] = Ep0Buffer[0];
+            EP1_OUT();
+        }
+        ep0_out_req = 0;
+        usb_state.setup_state = SETUP_STATE_IN;
+        UEP0_T_LEN = 0;
+        EP0_DATA1_ACK();
         break;
     default:
         // ERROR
@@ -160,6 +168,10 @@ void EP0_SETUP()
         {
         case USB_GET_DESCRIPTOR:
             datalen = GetUsbDescriptor(UsbSetupBuf->wValueH, UsbSetupBuf->wValueL, UsbSetupBuf->wIndexL, &pDataIn);
+            if (datalen == 0xFF) {
+                SETUP_STALL();
+                return;
+            }
             usb_state.setup_state = SETUP_DATA_IN;
             break;
 
@@ -297,6 +309,7 @@ void EP0_SETUP()
         case USB_GET_STATUS:
             Ep0Buffer[0] = 0x00 | (usb_state.remote_wake ? 0x02 : 0x00);
             Ep0Buffer[1] = 0x00;
+            pDataIn = Ep0Buffer;
             datalen = 2;
             usb_state.setup_state = SETUP_DATA_IN;
             break;
@@ -310,12 +323,13 @@ void EP0_SETUP()
         if (datalen == 0xFF) {
             SETUP_STALL();
             return;
-        }
-        if (datalen > 0) {
-            usb_state.setup_state = SETUP_STATE_IN;
-        } else {
+        } else if (datalen == 0xFE) {
+            usb_state.setup_state = SETUP_DATA_OUT;
+        } else if (datalen > 0) {
             pDataIn = Ep0Buffer;
             usb_state.setup_state = SETUP_DATA_IN;
+        } else {
+            usb_state.setup_state = SETUP_STATE_IN;
         }
     } else {
         SETUP_STALL();
@@ -327,6 +341,10 @@ void EP0_SETUP()
         UEP0_T_LEN = 0; //虽然尚未到状态阶段，但是提前预置上传0长度数据包以防主机提前进入状态阶段
         EP0_DATA1_ACK(); // 响应SETUP包的STATUS
         // usb_state.setup_state = SETUP_IDLE;
+        break;
+    case SETUP_DATA_OUT:
+        UEP0_T_LEN = 0;
+        EP_SET(0, bUEP_R_TOG, UEP_R_RES_ACK | UEP_T_RES_NAK);
         break;
     case SETUP_DATA_IN:
         DataInLen = DataInLen > datalen ? datalen : DataInLen;
@@ -397,8 +415,10 @@ static uint8_t ClassRequestHandler(PUSB_SETUP_REQ packet)
         break;
     case 0x09: //SetReport
         if (interface == 0 && recipient == USB_REQ_TO_INTERFACE) {
-            Ep1Buffer[0] = Ep0Buffer[0];
-            EP1_OUT();
+            if (packet->wLength > 0) {
+                ep0_out_req = 0x09;
+                return 0xFE;
+            }
         }
         break;
     case 0x0A: //SetIdle

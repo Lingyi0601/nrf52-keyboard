@@ -48,7 +48,7 @@ static void CH554SoftReset()
 static void CH554USBDevWakeup()
 {
     UDEV_CTRL |= bUD_LOW_SPEED;
-    DelayMs(2);
+    DelayMs(5);
     UDEV_CTRL &= ~bUD_LOW_SPEED;
 }
 
@@ -67,16 +67,21 @@ static INTERRUPT_USING(DeviceInterrupt, INT_NO_USB, 1) //USB中断服务程序,�
  */
 void KeyboardGenericUpload(uint8_t* packet, uint8_t len)
 {
-    if (len != 8)
+    if (len != 8 || !usb_state.is_ready)
         return;
-    if ((USB_MIS_ST & bUMS_SUSPEND) && usb_state.remote_wake) {
-        CH554USBDevWakeup();
-    } else {
-        usb_state.is_busy = true;
-        memcpy(&Ep1Buffer[64], packet, len);
-        UEP1_T_LEN = len;
-        UEP1_CTRL = UEP1_CTRL & ~MASK_UEP_T_RES | UEP_T_RES_ACK;
+    if (USB_MIS_ST & bUMS_SUSPEND) {
+        if (usb_state.remote_wake) {
+            CH554USBDevWakeup();
+        }
+        return;
     }
+
+    IE_USB = 0;
+    usb_state.is_busy = true;
+    memcpy(&Ep1Buffer[64], packet, len);
+    UEP1_T_LEN = len;
+    UEP1_CTRL = UEP1_CTRL & ~MASK_UEP_T_RES | UEP_T_RES_ACK;
+    IE_USB = 1;
 }
 
 /**
@@ -87,14 +92,21 @@ void KeyboardGenericUpload(uint8_t* packet, uint8_t len)
  */
 void KeyboardExtraUpload(uint8_t* packet, uint8_t len)
 {
-    if ((USB_MIS_ST & bUMS_SUSPEND) && usb_state.remote_wake) {
-        CH554USBDevWakeup();
-    } else {
-        usb_state.is_busy = true;
-        memcpy(Ep2Buffer, packet, len);
-        UEP2_T_LEN = len;
-        UEP2_CTRL = UEP2_CTRL & ~MASK_UEP_T_RES | UEP_T_RES_ACK;
+    if (len > 64 || !usb_state.is_ready)
+        return;
+    if (USB_MIS_ST & bUMS_SUSPEND) {
+        if (usb_state.remote_wake) {
+            CH554USBDevWakeup();
+        }
+        return;
     }
+
+    IE_USB = 0;
+    usb_state.is_busy = true;
+    memcpy(Ep2Buffer, packet, len);
+    UEP2_T_LEN = len;
+    UEP2_CTRL = UEP2_CTRL & ~MASK_UEP_T_RES | UEP_T_RES_ACK;
+    IE_USB = 1;
 }
 
 /**
@@ -105,15 +117,19 @@ void KeyboardExtraUpload(uint8_t* packet, uint8_t len)
  */
 void ResponseConfigurePacket(uint8_t* packet, uint8_t len)
 {
-    if (len > 64)
+    if (len > 63 || !usb_state.is_ready || (USB_MIS_ST & bUMS_SUSPEND))
         return;
 
+    IE_USB = 0;
     usb_state.is_busy = true;
     Ep3Buffer[64] = 0x3f; // packet id
     memcpy(&Ep3Buffer[65], packet, len);
-    memset(&Ep3Buffer[65 + len], 0, 64 - len - 2);
+    if (len < 63) {
+        memset(&Ep3Buffer[65 + len], 0, 63 - len);
+    }
     UEP3_T_LEN = 64;
     UEP3_CTRL = UEP3_CTRL & ~MASK_UEP_T_RES | UEP_T_RES_ACK;
+    IE_USB = 1;
 }
 
 /**
@@ -146,7 +162,14 @@ static void DisableWatchDog()
  */
 void EP3_OUT()
 {
-    uint8_t len = Ep3Buffer[2] + 2;
+    uint8_t payload_len;
+    uint8_t len;
+    if (USB_RX_LEN < 3)
+        return;
+    payload_len = Ep3Buffer[2];
+    if (payload_len > 60)
+        return;
+    len = payload_len + 2;
     if (Ep3Buffer[1] == 0xF0 && len == 2) {
         DisableWatchDog();
         USB_CTRL = 0;

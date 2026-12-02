@@ -134,7 +134,7 @@ static void uart_send_status()
     if (!IS_CHARGING) // 是否充满
         data |= 0x02;
 #endif
-    if (usb_state.is_ready || usb_state.remote_wake) // 是否连接主机
+    if (usb_state.is_ready) // 是否连接主机
         data |= 0x04;
     if (usb_state.protocol)
         data |= 0x08;
@@ -144,7 +144,11 @@ static void uart_send_status()
 }
 
 static uint8_t volatile __XDATA send_buff[64];
-static uint8_t send_len = 0;
+static uint8_t volatile send_len = 0;
+static volatile bool led_pending = false;
+static volatile uint8_t led_pending_val = 0;
+static uint8_t rx_idle_ticks = 0;
+static uint8_t busy_ticks = 0;
 
 /**
  * @brief UART状态的定期检测
@@ -152,10 +156,28 @@ static uint8_t send_len = 0;
  */
 void uart_check()
 {
-    // UART接收超时强制退出
+    // UART接收超时强制退出（5ms 无新字节则复位）
     if (uart_rx_state == STATE_DATA && last_pos == pos) {
-        uart_rx_state = STATE_IDLE;
+        if (++rx_idle_ticks >= 5) {
+            uart_rx_state = STATE_IDLE;
+            rx_idle_ticks = 0;
+        }
+    } else {
+        rx_idle_ticks = 0;
     }
+
+    // 防止主机未轮询或总线异常导致 is_busy 永久死锁（50ms 超时恢复）
+    if (usb_state.is_busy) {
+        if (++busy_ticks >= 50) {
+            IE_USB = 0;
+            usb_state.is_busy = false;
+            IE_USB = 1;
+            busy_ticks = 0;
+        }
+    } else {
+        busy_ticks = 0;
+    }
+
     // UART数据接收完毕，准备解析
     if (uart_arrive_flag) {
         uart_arrive_flag = false;
@@ -164,12 +186,20 @@ void uart_check()
 
     // 当前不在接收数据
     if (uart_rx_state == STATE_IDLE) {
-        if (send_len > 0) {
+        if (led_pending) {
+            IE_USB = 0;
+            uint8_t led_cmd = led_pending_val;
+            led_pending = false;
+            IE_USB = 1;
+            uart_tx(led_cmd);
+        } else if (send_len > 0) {
             // 有等待发送的数据则发送数据
             for (uint8_t i = 0; i < send_len; i++) {
                 uart_tx(send_buff[i]);
             }
+            IE_USB = 0;
             send_len = 0;
+            IE_USB = 1;
         } else if (!usb_state.is_busy) { // USB 当前空闲，可以轮询下一个数据包
             // 没有等待发送的数据，发送定期Query状态包
             uart_send_status();
@@ -197,18 +227,26 @@ void uart_recv(void)
     switch (uart_rx_state) {
     case STATE_IDLE:
         if (data >= 0x40) {
-            recv_len = (data >= 0x80) ? ((data & 0x7F) + 2) : ((data & 0x3F) + 3);
-            pos = 0;
-            recv_buff[pos++] = data;
-            uart_rx_state = STATE_DATA;
+            uint8_t expected_len = (data >= 0x80) ? ((data & 0x7F) + 2) : ((data & 0x3F) + 3);
+            if (expected_len <= sizeof(recv_buff)) {
+                recv_len = expected_len;
+                pos = 0;
+                recv_buff[pos++] = data;
+                uart_rx_state = STATE_DATA;
+            }
         }
         break;
 
     case STATE_DATA:
-        recv_buff[pos++] = data;
-        if (pos >= recv_len) {
+        if (pos < sizeof(recv_buff)) {
+            recv_buff[pos++] = data;
+            if (pos >= recv_len) {
+                uart_rx_state = STATE_IDLE;
+                uart_arrive_flag = true;
+            }
+        } else {
             uart_rx_state = STATE_IDLE;
-            uart_arrive_flag = true;
+            pos = 0;
         }
         break;
     }
@@ -221,8 +259,8 @@ void uart_recv(void)
  */
 void uart_send_led(uint8_t val)
 {
-    send_buff[0] = 0x20 + (val & 0x1F);
-    send_len = 1;
+    led_pending_val = 0x20 + (val & 0x1F);
+    led_pending = true;
 }
 
 /**
@@ -233,6 +271,9 @@ void uart_send_led(uint8_t val)
  */
 void uart_send_keymap(uint8_t* data, uint8_t len)
 {
+    if (len > sizeof(send_buff) - 2 || send_len > 0)
+        return;
+
     send_buff[0] = len + 0x80; // command
     for (uint8_t i = 0; i < len; i++)
         send_buff[i + 1] = data[i];
