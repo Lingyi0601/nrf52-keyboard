@@ -15,6 +15,7 @@ You should have received a copy of the GNU General Public License
 along with this program.  If not, see <https://www.gnu.org/licenses/>.
 */
 
+#include <string.h>
 #include <strings.h>
 
 #include "app_error.h"
@@ -93,15 +94,16 @@ static bool m_in_boot_mode = false; /**< Current protocol mode. */
 
 /** Provide status of data list is full or not */
 #define BUFFER_LIST_FULL() \
-    ((MAX_BUFFER_ENTRIES == buffer_list.count - 1) ? true : false)
+    ((buffer_list.count >= MAX_BUFFER_ENTRIES) ? true : false)
 
 /** Provides status of buffer list is empty or not */
 #define BUFFER_LIST_EMPTY() \
     ((0 == buffer_list.count) ? true : false)
 
-#define BUFFER_ELEMENT_INIT(i)                 \
-    do {                                       \
-        buffer_list.buffer[(i)].p_data = NULL; \
+#define BUFFER_ELEMENT_INIT(i)                                                      \
+    do {                                                                            \
+        buffer_list.buffer[(i)].data_len = 0;                                       \
+        memset(buffer_list.buffer[(i)].data, 0, sizeof(buffer_list.buffer[(i)].data)); \
     } while (0)
 
 /** @} */
@@ -110,7 +112,7 @@ static bool m_in_boot_mode = false; /**< Current protocol mode. */
 typedef struct hid_key_buffer {
     uint8_t index; /**< Report Index */
     uint8_t data_len; /**< Total length of data */
-    uint8_t* p_data; /**< Scanned key pattern */
+    uint8_t data[INPUT_REPORT_LEN_KEYBOARD]; /**< Buffered key pattern */
     ble_hids_t* p_instance; /**< Identifies peer and service instance */
 } buffer_entry_t;
 
@@ -284,6 +286,10 @@ static uint32_t buffer_enqueue(ble_hids_t* p_hids,
     buffer_entry_t* element;
     uint32_t err_code = NRF_SUCCESS;
 
+    if (pattern_len > sizeof(buffer_list.buffer[0].data)) {
+        return NRF_ERROR_DATA_SIZE;
+    }
+
     if (BUFFER_LIST_FULL()) {
         // Element cannot be buffered.
         err_code = NRF_ERROR_NO_MEM;
@@ -291,7 +297,7 @@ static uint32_t buffer_enqueue(ble_hids_t* p_hids,
         // Make entry of buffer element and copy data.
         element = &buffer_list.buffer[(buffer_list.wp)];
         element->p_instance = p_hids;
-        element->p_data = p_key_pattern;
+        memcpy(element->data, p_key_pattern, pattern_len);
         element->index = report_index;
         element->data_len = pattern_len;
 
@@ -330,7 +336,7 @@ static uint32_t buffer_dequeue(bool tx_flag)
         if (tx_flag) {
             err_code = send_key(p_element->p_instance,
                 p_element->index,
-                p_element->p_data,
+                p_element->data,
                 p_element->data_len);
             if (err_code == NRF_ERROR_RESOURCES) {
                 // Transmission could not be completed, do not remove the entry
@@ -370,6 +376,12 @@ void keys_send(uint8_t report_id, uint8_t key_pattern_len, uint8_t* p_key_patter
     // check if this function is disable
     if (report_index == INPUT_REP_INDEX_INVALID)
         return;
+
+    if (!BUFFER_LIST_EMPTY()) {
+        // 保持 FIFO 顺序，防止新报告插队导致释放包早于按下包发出
+        UNUSED_VARIABLE(buffer_enqueue(&m_hids, report_index, p_key_pattern, key_pattern_len));
+        return;
+    }
 
     err_code = send_key(&m_hids, report_index, p_key_pattern, key_pattern_len);
     // check if send success, otherwise enqueue this.
@@ -452,10 +464,18 @@ void hid_service_init(ble_srv_error_handler_t err_handler)
 void hid_event_handler(enum user_event evt, void* arg)
 {
     uint8_t subevt = (uint32_t)arg;
-    if (evt == USER_EVT_BLE_STATE_CHANGE && subevt == BLE_STATE_DISCONNECT)
-        buffer_dequeue(false); // 断开后清空所有未发送的按键
-    else if (evt == USER_EVT_INTERNAL && subevt == INTERNAL_EVT_GATTS_TX_COMPLETE)
-        buffer_dequeue(true); // 发送完毕后出队列
+    if (evt == USER_EVT_BLE_STATE_CHANGE && subevt == BLE_STATE_DISCONNECT) {
+        while (!BUFFER_LIST_EMPTY()) {
+            buffer_dequeue(false); // 断开后清空所有未发送的按键
+        }
+        m_in_boot_mode = false;
+    } else if (evt == USER_EVT_INTERNAL && subevt == INTERNAL_EVT_GATTS_TX_COMPLETE) {
+        while (!BUFFER_LIST_EMPTY()) {
+            if (buffer_dequeue(true) == NRF_ERROR_RESOURCES) {
+                break;
+            }
+        }
+    }
 }
 
 /**

@@ -64,13 +64,16 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #define MIN_CONN_INTERVAL MSEC_TO_UNITS(7.5, UNIT_1_25_MS) /**< Minimum connection interval (7.5 ms) */
 #define MAX_CONN_INTERVAL MSEC_TO_UNITS(30, UNIT_1_25_MS) /**< Maximum connection interval (30 ms). */
 #define SLAVE_LATENCY 6 /**< Slave latency. */
-#define CONN_SUP_TIMEOUT MSEC_TO_UNITS(430, UNIT_10_MS) /**< Connection supervisory timeout (430 ms). */
+#define CONN_SUP_TIMEOUT MSEC_TO_UNITS(4000, UNIT_10_MS) /**< Connection supervisory timeout (4000 ms). */
 
 uint16_t m_conn_handle = BLE_CONN_HANDLE_INVALID; /**< Handle of the current connection. */
-static pm_peer_id_t m_peer_id; /**< Device reference handle to the current bonded central. */
+static pm_peer_id_t m_peer_id = PM_PEER_ID_INVALID; /**< Device reference handle to the current bonded central. */
+static bool m_pending_adv_without_whitelist = false;
 
 #ifdef MULTI_DEVICE_SWITCH
 uint8_t ble_channel = 0; /** 当前蓝牙设备通道 */
+static bool m_pending_channel_switch = false;
+static uint8_t m_peer_app_data[8] __attribute__((aligned(4)));
 #endif
 
 NRF_BLE_GATT_DEF(m_gatt); /**< GATT module instance. */
@@ -79,6 +82,71 @@ BLE_ADVERTISING_DEF(m_advertising); /**< Advertising module instance. */
 
 static ble_uuid_t m_adv_uuids[] = { { BLE_UUID_HUMAN_INTERFACE_DEVICE_SERVICE, BLE_UUID_TYPE_BLE } };
 
+#ifdef MULTI_DEVICE_SWITCH
+static bool peer_matches_channel(pm_peer_id_t peer_id, uint8_t channel)
+{
+    uint8_t addr[8] __attribute__((aligned(4)));
+    uint32_t length = sizeof(addr);
+
+    if (pm_peer_data_app_data_load(peer_id, addr, &length) == NRF_SUCCESS && length >= 4) {
+        return addr[3] == channel;
+    }
+    return false;
+}
+
+static uint32_t filter_peers_by_channel(pm_peer_id_t* peer_ids, uint32_t count)
+{
+    uint32_t matched = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        if (peer_matches_channel(peer_ids[i], ble_channel)) {
+            peer_ids[matched++] = peer_ids[i];
+        }
+    }
+    return matched;
+}
+
+static void save_peer_channel_data(pm_peer_id_t peer_id)
+{
+    if (peer_id == PM_PEER_ID_INVALID) {
+        return;
+    }
+    if (peer_matches_channel(peer_id, ble_channel)) {
+        return;
+    }
+
+    ble_gap_addr_t gap_addr;
+    if (sd_ble_gap_addr_get(&gap_addr) != NRF_SUCCESS) {
+        return;
+    }
+
+    memset(m_peer_app_data, 0, sizeof(m_peer_app_data));
+    memcpy(m_peer_app_data, gap_addr.addr, BLE_GAP_ADDR_LEN);
+    m_peer_app_data[3] = ble_channel;
+
+    // 异步写入通道标识到 peer app data，供后续按通道过滤与重绑删除使用
+    (void)pm_peer_data_app_data_store(peer_id, m_peer_app_data, sizeof(m_peer_app_data), NULL);
+}
+
+static void apply_channel_addr(uint8_t id)
+{
+    ret_code_t ret;
+    ble_gap_addr_t gap_addr;
+
+    (void)sd_ble_gap_adv_stop(m_advertising.adv_handle);
+
+    ret = sd_ble_gap_addr_get(&gap_addr);
+    APP_ERROR_CHECK(ret);
+
+    gap_addr.addr[3] = id;
+
+    ret = sd_ble_gap_addr_set(&gap_addr);
+    if (ret == BLE_ERROR_GAP_DEVICE_IDENTITIES_IN_USE) {
+        (void)pm_device_identities_list_set(NULL, 0);
+        ret = sd_ble_gap_addr_set(&gap_addr);
+    }
+    APP_ERROR_CHECK(ret);
+}
+#endif
 
 /**@brief Function for setting filtered whitelist.
  *
@@ -91,6 +159,10 @@ static void whitelist_set(pm_peer_id_list_skip_t skip)
 
     ret_code_t err_code = pm_peer_id_list(peer_ids, &peer_id_count, PM_PEER_ID_INVALID, skip);
     APP_ERROR_CHECK(err_code);
+
+#ifdef MULTI_DEVICE_SWITCH
+    peer_id_count = filter_peers_by_channel(peer_ids, peer_id_count);
+#endif
 
     err_code = pm_whitelist_set(peer_ids, peer_id_count);
     APP_ERROR_CHECK(err_code);
@@ -107,6 +179,10 @@ static void identities_set(pm_peer_id_list_skip_t skip)
 
     ret_code_t err_code = pm_peer_id_list(peer_ids, &peer_id_count, PM_PEER_ID_INVALID, skip);
     APP_ERROR_CHECK(err_code);
+
+#ifdef MULTI_DEVICE_SWITCH
+    peer_id_count = filter_peers_by_channel(peer_ids, peer_id_count);
+#endif
 
     err_code = pm_device_identities_list_set(peer_ids, peer_id_count);
     APP_ERROR_CHECK(err_code);
@@ -238,21 +314,14 @@ void switch_device_id_write(uint8_t val)
  */
 static void peer_list_find_and_delete_bond(void)
 {
-    pm_peer_id_t peer_id;
-
-    peer_id = pm_next_peer_id_get(PM_PEER_ID_INVALID);
+    pm_peer_id_t peer_id = pm_next_peer_id_get(PM_PEER_ID_INVALID);
 
     while (peer_id != PM_PEER_ID_INVALID) {
-        uint32_t length = 8;
-        uint8_t addr[8];
-
-        if (pm_peer_data_app_data_load(peer_id, addr, &length) == NRF_SUCCESS) {
-            if (addr[3] == ble_channel) {
-                pm_peer_delete(peer_id);
-            }
+        pm_peer_id_t next_peer_id = pm_next_peer_id_get(peer_id);
+        if (peer_matches_channel(peer_id, ble_channel)) {
+            (void)pm_peer_delete(peer_id);
         }
-
-        peer_id = pm_next_peer_id_get(peer_id);
+        peer_id = next_peer_id;
     }
 }
 
@@ -263,8 +332,6 @@ static void peer_list_find_and_delete_bond(void)
  */
 void switch_device_select(uint8_t id)
 {
-    ret_code_t ret;
-    ble_gap_addr_t gap_addr;
 //如果启用USB功能，当切换设备时，先禁用USB
 #ifdef HAS_USB
     if (usb_working()) {
@@ -274,22 +341,20 @@ void switch_device_select(uint8_t id)
     // 如果重复切换，则直接退出，不做任何操作
     if (id == ble_channel) {
         return;
-    } else {
-        ble_disconnect();
     }
+
     ble_channel = id;
-
     switch_device_id_write(id);
-
-    ret = sd_ble_gap_addr_get(&gap_addr);
-    APP_ERROR_CHECK(ret);
-
-    gap_addr.addr[3] = id;
-
-    ret = sd_ble_gap_addr_set(&gap_addr);
-    APP_ERROR_CHECK(ret);
-
+    m_peer_id = PM_PEER_ID_INVALID;
     trig_event_param(USER_EVT_BLE_DEVICE_SWITCH, id);
+
+    if (m_conn_handle != BLE_CONN_HANDLE_INVALID) {
+        m_pending_channel_switch = true;
+        ble_disconnect();
+    } else {
+        apply_channel_addr(id);
+        whitelist_set(PM_PEER_ID_LIST_SKIP_NO_ID_ADDR);
+    }
 }
 
 /**
@@ -310,19 +375,8 @@ void switch_device_rebond()
  */
 void switch_device_init()
 {
-
-    ret_code_t ret;
-    ble_gap_addr_t gap_addr;
     ble_channel = switch_device_id_read();
-
-    ret = sd_ble_gap_addr_get(&gap_addr);
-    APP_ERROR_CHECK(ret);
-
-    gap_addr.addr[3] = ble_channel;
-
-    ret = sd_ble_gap_addr_set(&gap_addr);
-    APP_ERROR_CHECK(ret);
-
+    apply_channel_addr(ble_channel);
     trig_event_param(USER_EVT_BLE_DEVICE_SWITCH, ble_channel);
 }
 #endif
@@ -348,20 +402,35 @@ void advertising_start(bool erase_bonds)
  * @brief 重新开启蓝牙广播.
  * 
  * @param[in] mode  广播模式
- * @param[in] whitelist  是否启用白名单
+ * @param[in] reset 是否跳过白名单直接广播
  */
 void advertising_restart(ble_adv_mode_t mode, bool reset)
 {
-    if (m_conn_handle == BLE_CONN_HANDLE_INVALID) {
-        sd_ble_gap_adv_stop(m_advertising.adv_handle);
-        ble_advertising_start(&m_advertising, mode);
-    } else {
+    if (m_conn_handle != BLE_CONN_HANDLE_INVALID) {
+        if (reset) {
+            m_pending_adv_without_whitelist = true;
+        }
         host_driver_clear_all();
-        sd_ble_gap_disconnect(m_conn_handle, BLE_HCI_REMOTE_USER_TERMINATED_CONNECTION);
+        ret_code_t err = sd_ble_gap_disconnect(m_conn_handle, BLE_HCI_REMOTE_USER_TERMINATED_CONNECTION);
+        if (err != NRF_ERROR_INVALID_STATE) {
+            APP_ERROR_CHECK(err);
+        }
+        return;
     }
 
+    (void)sd_ble_gap_adv_stop(m_advertising.adv_handle);
     if (reset) {
-        ble_advertising_restart_without_whitelist(&m_advertising);
+        m_advertising.adv_mode_current = mode;
+        ret_code_t ret = ble_advertising_restart_without_whitelist(&m_advertising);
+        if (ret != NRF_ERROR_INVALID_STATE) {
+            APP_ERROR_CHECK(ret);
+        }
+    } else {
+        whitelist_set(PM_PEER_ID_LIST_SKIP_NO_ID_ADDR);
+        ret_code_t ret = ble_advertising_start(&m_advertising, mode);
+        if (ret != NRF_ERROR_INVALID_STATE) {
+            APP_ERROR_CHECK(ret);
+        }
     }
 }
 
@@ -371,8 +440,11 @@ void advertising_restart(ble_adv_mode_t mode, bool reset)
  */
 void advertising_slow()
 {
+    (void)sd_ble_gap_adv_stop(m_advertising.adv_handle);
     ret_code_t ret = ble_advertising_start(&m_advertising, BLE_ADV_MODE_SLOW);
-    APP_ERROR_CHECK(ret);
+    if (ret != NRF_ERROR_INVALID_STATE) {
+        APP_ERROR_CHECK(ret);
+    }
 }
 
 #ifndef MULTI_DEVICE_SWITCH
@@ -466,6 +538,9 @@ static void pm_evt_handler(pm_evt_t const* p_evt)
     switch (p_evt->evt_id) {
     case PM_EVT_CONN_SEC_SUCCEEDED:
         m_peer_id = p_evt->peer_id;
+#ifdef MULTI_DEVICE_SWITCH
+        save_peer_channel_data(p_evt->peer_id);
+#endif
         trig_event_param(USER_EVT_BLE_STATE_CHANGE, BLE_STATE_CONNECTED);
         break;
 
@@ -480,7 +555,9 @@ static void pm_evt_handler(pm_evt_t const* p_evt)
     case PM_EVT_PEER_DATA_UPDATE_SUCCEEDED:
         if (p_evt->params.peer_data_update_succeeded.flash_changed && (p_evt->params.peer_data_update_succeeded.data_id == PM_PEER_DATA_ID_BONDING)) {
             // Note: You should check on what kind of white list policy your application should use.
-
+#ifdef MULTI_DEVICE_SWITCH
+            save_peer_channel_data(p_evt->peer_id);
+#endif
             whitelist_set(PM_PEER_ID_LIST_SKIP_NO_ID_ADDR);
         }
         break;
@@ -773,17 +850,51 @@ static void ble_evt_handler(ble_evt_t const* p_ble_evt, void* p_context)
     ret_code_t err_code;
 
     switch (p_ble_evt->header.evt_id) {
-    case BLE_GAP_EVT_CONNECTED:
+    case BLE_GAP_EVT_CONNECTED: {
+        uint16_t old_conn = m_conn_handle;
+        UNUSED_PARAMETER(old_conn);
         m_conn_handle = p_ble_evt->evt.gap_evt.conn_handle;
+        m_pending_adv_without_whitelist = false;
+#ifdef MULTI_DEVICE_SWITCH
+        m_pending_channel_switch = false;
+#endif
         err_code = nrf_ble_qwr_conn_handle_assign(&m_qwr, m_conn_handle);
         APP_ERROR_CHECK(err_code);
-        ble_conn_handle_change(m_conn_handle, p_ble_evt->evt.gap_evt.conn_handle);
+        ble_conn_handle_change(old_conn, m_conn_handle);
         break;
+    }
 
     case BLE_GAP_EVT_DISCONNECTED:
         ble_conn_handle_change(m_conn_handle, BLE_CONN_HANDLE_INVALID);
         m_conn_handle = BLE_CONN_HANDLE_INVALID;
         trig_event_param(USER_EVT_BLE_STATE_CHANGE, BLE_STATE_DISCONNECT);
+#ifdef MULTI_DEVICE_SWITCH
+        if (m_pending_channel_switch || m_pending_adv_without_whitelist) {
+            bool need_channel_switch = m_pending_channel_switch;
+            bool need_no_wl = m_pending_adv_without_whitelist;
+            m_pending_channel_switch = false;
+            m_pending_adv_without_whitelist = false;
+
+            (void)sd_ble_gap_adv_stop(m_advertising.adv_handle);
+            if (need_channel_switch) {
+                apply_channel_addr(ble_channel);
+                whitelist_set(PM_PEER_ID_LIST_SKIP_NO_ID_ADDR);
+            }
+            if (need_no_wl) {
+                m_advertising.adv_mode_current = BLE_ADV_MODE_FAST;
+                (void)ble_advertising_restart_without_whitelist(&m_advertising);
+            } else {
+                (void)ble_advertising_start(&m_advertising, BLE_ADV_MODE_FAST);
+            }
+        }
+#else
+        if (m_pending_adv_without_whitelist) {
+            m_pending_adv_without_whitelist = false;
+            (void)sd_ble_gap_adv_stop(m_advertising.adv_handle);
+            m_advertising.adv_mode_current = BLE_ADV_MODE_FAST;
+            (void)ble_advertising_restart_without_whitelist(&m_advertising);
+        }
+#endif
         break; // BLE_GAP_EVT_DISCONNECTED
 
     case BLE_GAP_EVT_PHY_UPDATE_REQUEST: {
