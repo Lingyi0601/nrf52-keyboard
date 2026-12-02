@@ -57,6 +57,9 @@ void macro_cancle()
 
 void action_macro_play(const macro_t* macro_p)
 {
+    if (macro_p == MACRO_NONE) {
+        return;
+    }
     // 处理循环宏
     if (macro_repeaet) {
         // 按下了同一个宏按键，则取消宏

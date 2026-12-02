@@ -70,10 +70,16 @@ static void check_keymap()
     keymap_valid = flag;
 }
 #define USE_KEYMAP keymap_valid
+
+__attribute__((weak)) uint8_t default_keymap_layer_count(void)
+{
+    return 2;
+}
+
 #ifndef ACTIONMAP_ENABLE
 uint8_t keymap_key_to_keycode(uint8_t layer, keypos_t key)
 {
-    if (layer >= KEYMAP_LAYER_SIZE || key.col >= MATRIX_COLS || key.row >= MATRIX_ROWS)
+    if (layer >= MAX_LAYER || key.col >= MATRIX_COLS || key.row >= MATRIX_ROWS)
         return KC_NO;
     if (USE_KEYMAP)
         return keymap_block[layer * KEYMAP_LAYER_SIZE + key.row * MATRIX_COLS + key.col];
@@ -85,7 +91,7 @@ extern const action_t actionmaps[][MATRIX_ROWS][MATRIX_COLS];
 
 action_t action_for_key(uint8_t layer, keypos_t key)
 {
-    if (layer >= KEYMAP_LAYER_SIZE || key.col >= MATRIX_COLS || key.row >= MATRIX_ROWS) {
+    if (layer >= MAX_LAYER || key.col >= MATRIX_COLS || key.row >= MATRIX_ROWS) {
         action_t action = AC_NO;
         return action;
     }
@@ -99,6 +105,38 @@ action_t action_for_key(uint8_t layer, keypos_t key)
     }
 }
 #endif
+
+void storage_keymap_reset_default(void)
+{
+    uint8_t default_layers = default_keymap_layer_count();
+    memset(keymap_block, 0, sizeof(keymap_block));
+
+    for (uint8_t layer = 0; layer < DYNAMIC_KEYMAP_LAYER_COUNT && layer < MAX_LAYER; layer++) {
+        for (uint8_t row = 0; row < MATRIX_ROWS; row++) {
+            for (uint8_t col = 0; col < MATRIX_COLS; col++) {
+#ifdef ACTIONMAP_ENABLE
+                action_t act = (layer < default_layers)
+                    ? actionmaps[layer][row][col]
+                    : (action_t)ACTION_TRANSPARENT;
+                uint16_t index = layer * KEYMAP_LAYER_SIZE + row * KEYMAP_ROW_SIZE + col * 2;
+                keymap_block[index] = (uint8_t)(act.code & 0xFF);
+                keymap_block[index + 1] = (uint8_t)(act.code >> 8);
+#else
+                uint8_t kc = (layer < default_layers) ? keymaps[layer][row][col] : KC_TRNS;
+                keymap_block[layer * KEYMAP_LAYER_SIZE + row * MATRIX_COLS + col] = kc;
+#endif
+            }
+        }
+    }
+    check_keymap();
+}
+
+void storage_keymap_ensure_loaded(void)
+{
+    if (!keymap_valid) {
+        storage_keymap_reset_default();
+    }
+}
 
 #ifndef ACTIONMAP_ENABLE
 #define FN_BLOCK_SIZE_WORD GET_WORD(MAX_FN_KEYS * 2)
@@ -116,6 +154,13 @@ action_t keymap_fn_to_action(uint8_t keycode)
         return fn_actions[FN_INDEX(keycode)];
 }
 #endif
+#else
+__attribute__((weak)) uint8_t default_keymap_layer_count(void)
+{
+    return 2;
+}
+void storage_keymap_reset_default(void) { }
+void storage_keymap_ensure_loaded(void) { }
 #endif
 
 #ifdef MACRO_STORAGE
@@ -124,9 +169,23 @@ action_t keymap_fn_to_action(uint8_t keycode)
 
 REGISTER_FDS_BLOCK(macro, MACRO_BLOCK_SIZE_WORD, MACRO_RECORD_KEY)
 
+__attribute__((weak)) bool via_macro_play(uint8_t id)
+{
+    (void)id;
+    return false;
+}
+
+void storage_macro_reset(void)
+{
+    memset(macro_block, 0, sizeof(macro_block));
+}
+
 const macro_t* action_get_macro(keyrecord_t* record, uint8_t id, uint8_t opt)
 {
+    (void)opt;
     if (!record->event.pressed)
+        return MACRO_NONE;
+    if (via_macro_play(id))
         return MACRO_NONE;
     if (id == 0)
         return macro_block;
@@ -144,10 +203,12 @@ const macro_t* action_get_macro(keyrecord_t* record, uint8_t id, uint8_t opt)
 
     return MACRO_NONE;
 }
+#else
+void storage_macro_reset(void) { }
 #endif
 
 #ifdef CONFIG_STORAGE
-#define CONFIG_BLOCK_SIZE_WORD 4
+#define CONFIG_BLOCK_SIZE_WORD 8
 #define CONFIG_BLOCK_SIZE_BYTE CONFIG_BLOCK_SIZE_WORD * 4
 #define CONFIG_RECORD_KEY 0x0497
 

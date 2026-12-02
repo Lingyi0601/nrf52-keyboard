@@ -11,6 +11,9 @@
 #endif
 
 #define MAX_LAYER 8 // 存储区域中最大层数
+#ifndef DYNAMIC_KEYMAP_LAYER_COUNT
+#define DYNAMIC_KEYMAP_LAYER_COUNT 4
+#endif
 #define MAX_FN_KEYS 32 // 存储区域最大Fn数目
 #define MAX_MACRO_SIZE 1024 // 宏存储区域最大容量
 #define FILE_ID 0x0514
@@ -35,6 +38,14 @@ bool storage_write(uint8_t mask);
 void storage_delete(uint8_t mask);
 uint16_t storage_read_data(enum storage_type type, uint16_t offset, uint16_t len, uint8_t* data);
 uint16_t storage_write_data(enum storage_type type, uint16_t offset, uint16_t len, uint8_t* data);
+uint8_t default_keymap_layer_count(void);
+void storage_keymap_reset_default(void);
+void storage_keymap_ensure_loaded(void);
+void storage_macro_reset(void);
+
+#ifdef MACRO_STORAGE
+extern uint8_t macro_block[];
+#endif
 
 // 若启用了BOOTMAGIC_ENABLE则自动启用CONFIG_STORAGE
 #ifdef BOOTMAGIC_ENABLE

@@ -30,7 +30,7 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #include "../ble/ble_hid_service.h"
 #include "../main.h"
 #include "app_timer.h"
-#include "hid_configuration.h"
+#include "via_protocol.h"
 #include "host.h"
 
 #include "keyboard_host_driver.h"
@@ -242,13 +242,11 @@ static void uart_on_recv()
             recv_index++;
             if (recv_index >= recv_len) {
                 recv_index = 0;
-                if (recv_len >= 4 && recv_len <= sizeof(recv_buf)) {
+                if (recv_len >= 3 && recv_len <= sizeof(recv_buf)) {
                     uint8_t sum = checksum(recv_buf, recv_len - 1);
                     if (sum == recv_buf[recv_len - 1]) {
-                        // U_CMD H_CMD H_LEN H_DAT... U_SUM
-                        hid_on_recv(recv_buf[1], recv_len - 4, &recv_buf[3]);
-                    } else {
-                        hid_response_generic(HID_RESP_UART_CHECKSUM_ERROR);
+                        // U_CMD VIA_PKT... U_SUM
+                        via_rx_enqueue_isr(&recv_buf[1], (uint8_t)(recv_len - 2));
                     }
                 }
                 recv_len = 0;

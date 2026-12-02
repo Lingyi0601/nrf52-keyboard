@@ -17,9 +17,12 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 #include "store_config.h"
 #include "data_storage.h"
-#include "hid_configuration.h"
 #include "keyboard_config.h"
 #include "util.h"
+
+#ifndef HID_CONFIG
+#define HID_CONFIG(code, config_section)
+#endif
 
 #ifdef CONFIG_STORAGE
 

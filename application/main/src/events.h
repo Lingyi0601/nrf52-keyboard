@@ -72,6 +72,11 @@ enum user_event {
      * 
      */
     USER_EVT_BATTERY_INFO_REFRESH,
+    /**
+     * @brief VIA Raw HID 接收事件
+     * 
+     */
+    USER_EVT_VIA_RX,
 };
 
 /**
