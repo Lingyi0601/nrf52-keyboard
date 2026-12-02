@@ -73,7 +73,7 @@ const action_t actionmaps[][MATRIX_ROWS][MATRIX_COLS] = {
 
 	[1] = ACTIONMAP(
 		ESC, FN6, FN7, FN8, F4, F5, F6, F7, F8, F9, F10, F11, F12, DEL, PSCR, SLCK, FN10, 
-		GRV, FN1, FN2, FN3, FN4, FN5, 6, 7, 8, 9, 0, MINS, EQL, BSPC, INS, HOME, PGUP, 
+		GRV, FN1, FN2, FN3, FN4, FN5, FN12, 7, 8, 9, 0, MINS, EQL, BSPC, INS, HOME, PGUP, 
 		TAB, Q, W, E, R, T, Y, U, I, O, P, LBRC, RBRC, BSLS, DEL, END, PGDN, 
 		CAPS, A, S, D, F, G, H, J, K, L, SCLN, QUOT, ENT, 
 		LSFT, Z, X, C, V, B, N, M, COMM, DOT, SLSH, RSFT, UP, 
