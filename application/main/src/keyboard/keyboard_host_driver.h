@@ -24,6 +24,11 @@ bool keys_queue_empty(void);
 void send_packet(uint8_t index, uint8_t len, uint8_t* keys);
 
 /**
+ * @brief 清空当前活动输出通道的已按下按键及本地按键状态
+ */
+void host_driver_clear_all(void);
+
+/**
  * @brief 发送数据的类型
  * 
  */

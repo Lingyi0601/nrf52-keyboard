@@ -41,6 +41,7 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 #include "ble_config.h"
 #include "data_storage.h"
+#include "keyboard_host_driver.h"
 #include "util.h"
 #include <string.h>
 
@@ -113,6 +114,7 @@ static void identities_set(pm_peer_id_list_skip_t skip)
 
 static void ble_disconnect()
 {
+    host_driver_clear_all();
     sd_ble_gap_adv_stop(m_advertising.adv_handle);
     if (m_conn_handle != BLE_CONN_HANDLE_INVALID) {
         ret_code_t err_code = sd_ble_gap_disconnect(m_conn_handle,
@@ -354,6 +356,7 @@ void advertising_restart(ble_adv_mode_t mode, bool reset)
         sd_ble_gap_adv_stop(m_advertising.adv_handle);
         ble_advertising_start(&m_advertising, mode);
     } else {
+        host_driver_clear_all();
         sd_ble_gap_disconnect(m_conn_handle, BLE_HCI_REMOTE_USER_TERMINATED_CONNECTION);
     }
 

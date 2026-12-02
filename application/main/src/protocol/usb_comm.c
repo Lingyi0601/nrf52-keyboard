@@ -398,6 +398,7 @@ void usb_comm_sleep_prepare()
 void usb_comm_switch()
 {
     if ((status.state == UART_STATE_WORKING) && status.host_connected) {
+        host_driver_clear_all();
         status.usb_disable = !status.usb_disable;
         send_event(USER_EVT_USB, status.usb_disable ? USB_NOT_WORKING : USB_WORKING);
     }
