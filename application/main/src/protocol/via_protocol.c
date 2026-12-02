@@ -35,6 +35,9 @@
 #include "keyboard_evt.h"
 #include "keyboard_fn.h"
 #include "keycode.h"
+#ifndef ACTIONMAP_ENABLE
+#include "keymap.h"
+#endif
 #include "matrix.h"
 #include "timer.h"
 

@@ -26,8 +26,10 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #include "action_code.h"
 #include "actionmap_common.h"
 #include "keyboard_fn.h"
+#ifdef RGB_MATRIX_ENABLE
 #include "rgb_matrix.h"
 #include "rgb_matrix_types.h"
+#endif
 #include "user_fn.h"
 #include "host.h"
 
