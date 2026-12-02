@@ -4,6 +4,7 @@
  * @LastEditors: 林子 94795254@qq.com
  * @LastEditTime: 2023-08-05 18:18:57
  * @FilePath: \nrf52-keyboard\keyboard\sn80\actionmap_plain.c
+ */
 /*
  Copyright (C) 2021,2022 Geno <geno@live.com>
 
