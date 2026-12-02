@@ -36,6 +36,7 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #include "hid_configuration.h"
 #endif
 #include "host.h"
+#include "timer.h"
 
 #include "keyboard_host_driver.h"
 #include "queue.h"
@@ -49,6 +50,9 @@ uint8_t keyboard_led_val_usb;
 static uint8_t recv_buf[64];
 static uint8_t recv_index;
 static uint8_t recv_len;
+static uint32_t recv_last_tick;
+static volatile bool uart_tx_busy;
+static uint32_t uart_tx_start_tick;
 
 enum uart_usb_state {
     UART_STATE_IDLE, // 当前 UART 没有正常工作
@@ -191,10 +195,19 @@ static void set_state(bool host, bool charge_full, bool protocol)
  */
 static void uart_send(uint8_t* data, uint8_t len)
 {
+    if (len == 0) {
+        return;
+    }
+    uart_tx_busy = true;
+    uart_tx_start_tick = timer_read32();
     for (uint8_t i = 0; i < len; i++) {
         uint32_t ret_code = app_uart_put(data[i]);
-        if (ret_code != NRF_SUCCESS)
+        if (ret_code != NRF_SUCCESS) {
+            if (i == 0) {
+                uart_tx_busy = false;
+            }
             break;
+        }
     }
 }
 
@@ -208,6 +221,11 @@ static void uart_on_recv()
     // CMD DAT ... DAT SUM
     uint8_t buff;
     while (app_uart_get(&buff) == NRF_SUCCESS) {
+        if (recv_index > 0 && timer_elapsed32(recv_last_tick) > 20) {
+            recv_index = 0;
+            recv_len = 0;
+        }
+        recv_last_tick = timer_read32();
         recv_buf[recv_index] = buff;
         if (!recv_index) {
             if (buff >= 0x80) { // 配置下发
@@ -234,8 +252,8 @@ static void uart_on_recv()
                 if (success) {
                     uart_q_dequeue();
                 }
-                // 尝试发送下一个
-                if (!uart_q_empty()) {
+                // 尝试发送下一个（避免上包未发完时重复压入 FIFO 造成丢字节）
+                if (!uart_q_empty() && (!uart_tx_busy || timer_elapsed32(uart_tx_start_tick) > 20)) {
                     uint8_t data[64];
                     uint8_t len = uart_q_peek(data);
                     uart_send(data, len);
@@ -280,6 +298,7 @@ static void uart_to_idle()
     uart_q_clear();
     recv_index = 0;
     recv_len = 0;
+    uart_tx_busy = false;
     app_uart_close();
 #ifndef UART_DET
     nrf_gpio_cfg_input(UART_RXD, NRF_GPIO_PIN_PULLDOWN);
@@ -306,6 +325,7 @@ static void uart_evt_handler(app_uart_evt_t* p_app_uart_event)
         break;
 
     case APP_UART_TX_EMPTY:
+        uart_tx_busy = false;
         break;
 
     //case APP_UART_COMMUNICATION_ERROR:
@@ -314,6 +334,9 @@ static void uart_evt_handler(app_uart_evt_t* p_app_uart_event)
     //    break;
     case APP_UART_FIFO_ERROR:
         app_uart_flush();
+        recv_index = 0;
+        recv_len = 0;
+        uart_tx_busy = false;
         break;
     default:
         break;
@@ -335,7 +358,7 @@ static void uart_init_hardware()
         .use_parity = false
     };
 
-    APP_UART_FIFO_INIT(&config, 64, 64, uart_evt_handler, APP_IRQ_PRIORITY_LOW, err_code);
+    APP_UART_FIFO_INIT(&config, 128, 128, uart_evt_handler, APP_IRQ_PRIORITY_LOW, err_code);
     APP_ERROR_CHECK(err_code);
 
     status.state = UART_STATE_INITED;

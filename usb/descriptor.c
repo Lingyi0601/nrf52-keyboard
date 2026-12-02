@@ -93,6 +93,12 @@ static uint8_t getStringDescriptor(uint8_t order, uint8_t** strPtor)
         strlen = fillSerial();
         *strPtor = descBuffer;
         break;
+#ifdef VIA_ENABLE
+    case STRING_DESCRIPTOR_INTERFACE_2:
+        strlen = fillDescBuffer(PRODUCT);
+        *strPtor = descBuffer;
+        break;
+#endif
     default:
         if (order >= STRING_DESCRIPTOR_INTERFACE_0 && order < STRING_DESCRIPTOR_INTERFACE_END) {
             order -= STRING_DESCRIPTOR_INTERFACE_0;

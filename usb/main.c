@@ -117,11 +117,11 @@ void KeyboardExtraUpload(uint8_t* packet, uint8_t len)
  * @param packet 数据包
  * @param len 长度
  */
-void ResponseConfigurePacket(uint8_t* packet, uint8_t len)
+bool ResponseConfigurePacket(uint8_t* packet, uint8_t len)
 {
 #ifdef VIA_ENABLE
-    if (len > RAW_EPSIZE || !usb_state.is_ready || (USB_MIS_ST & bUMS_SUSPEND))
-        return;
+    if (len > RAW_EPSIZE || !usb_state.is_ready || (USB_MIS_ST & bUMS_SUSPEND) || usb_state.is_busy)
+        return false;
 
     IE_USB = 0;
     usb_state.is_busy = true;
@@ -132,9 +132,10 @@ void ResponseConfigurePacket(uint8_t* packet, uint8_t len)
     UEP3_T_LEN = RAW_EPSIZE;
     UEP3_CTRL = UEP3_CTRL & ~MASK_UEP_T_RES | UEP_T_RES_ACK;
     IE_USB = 1;
+    return true;
 #else
-    if (len > 63 || !usb_state.is_ready || (USB_MIS_ST & bUMS_SUSPEND))
-        return;
+    if (len > 63 || !usb_state.is_ready || (USB_MIS_ST & bUMS_SUSPEND) || usb_state.is_busy)
+        return false;
 
     IE_USB = 0;
     usb_state.is_busy = true;
@@ -146,6 +147,7 @@ void ResponseConfigurePacket(uint8_t* packet, uint8_t len)
     UEP3_T_LEN = 64;
     UEP3_CTRL = UEP3_CTRL & ~MASK_UEP_T_RES | UEP_T_RES_ACK;
     IE_USB = 1;
+    return true;
 #endif
 }
 
@@ -197,6 +199,7 @@ void EP3_OUT()
         memset((uint8_t*)&Ep3Buffer[USB_RX_LEN], 0, RAW_EPSIZE - USB_RX_LEN);
     }
     uart_send_keymap((uint8_t*)Ep3Buffer, RAW_EPSIZE);
+    UEP3_CTRL = (UEP3_CTRL & ~MASK_UEP_R_RES) | UEP_R_RES_NAK;
 #else
     uint8_t payload_len;
     uint8_t len;
@@ -214,6 +217,7 @@ void EP3_OUT()
         isp_enter();
     }
     uart_send_keymap((uint8_t*)&Ep3Buffer[1], len);
+    UEP3_CTRL = (UEP3_CTRL & ~MASK_UEP_R_RES) | UEP_R_RES_NAK;
 #endif
 }
 

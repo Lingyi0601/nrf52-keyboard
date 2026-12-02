@@ -105,8 +105,9 @@ static void uart_data_parser(void)
     if (command >= 0x80) {
         // 通信响应数据包
         uint8_t datalen = command & 0x7F;
-        ResponseConfigurePacket(&recv_buff[1], datalen);
-        last_success = true;
+        if (ResponseConfigurePacket(&recv_buff[1], datalen)) {
+            last_success = true;
+        }
     } else if (command >= 0x40) {
         uint8_t index = recv_buff[1];
         uint8_t kplen = (command & 0x3F);
@@ -186,7 +187,11 @@ void uart_check()
 
     // 当前不在接收数据
     if (uart_rx_state == STATE_IDLE) {
-        if (led_pending) {
+        if (last_success) {
+            // 优先确认上一包已成功收下，促使 nRF52 立即出队，避免高并发时被下一轮轮询阻塞
+            uart_send_status();
+            last_success = false;
+        } else if (led_pending) {
             IE_USB = 0;
             uint8_t led_cmd = led_pending_val;
             led_pending = false;
@@ -199,6 +204,7 @@ void uart_check()
             }
             IE_USB = 0;
             send_len = 0;
+            UEP3_CTRL = (UEP3_CTRL & ~MASK_UEP_R_RES) | UEP_R_RES_ACK;
             IE_USB = 1;
         } else if (!usb_state.is_busy) { // USB 当前空闲，可以轮询下一个数据包
             // 没有等待发送的数据，发送定期Query状态包
